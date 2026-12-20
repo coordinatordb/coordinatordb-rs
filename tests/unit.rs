@@ -364,24 +364,24 @@ async fn custom_ca_and_mtls_https_handshake_works() {
 
     let mut client_roots = rustls::RootCertStore::empty();
     client_roots.add(ca_cert.der().clone()).unwrap();
+    #[allow(deprecated)]
+    let crypto_provider = Arc::new(rustls::crypto::ring::default_provider());
     let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(client_roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::clone(&crypto_provider),
     )
     .build()
     .unwrap();
 
-    let server_tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-    .unwrap()
-    .with_client_cert_verifier(client_verifier)
-    .with_single_cert(
-        vec![CertificateDer::from(server_cert.der().to_vec())],
-        PrivateKeyDer::try_from(server_key.serialize_der()).unwrap(),
-    )
-    .unwrap();
+    let server_tls_cfg = rustls::ServerConfig::builder_with_provider(crypto_provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .unwrap()
+        .with_client_cert_verifier(client_verifier)
+        .with_single_cert(
+            vec![CertificateDer::from(server_cert.der().to_vec())],
+            PrivateKeyDer::try_from(server_key.serialize_der()).unwrap(),
+        )
+        .unwrap();
 
     let acceptor = TlsAcceptor::from(Arc::new(server_tls_cfg));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

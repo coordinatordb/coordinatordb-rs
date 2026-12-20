@@ -734,6 +734,7 @@ async fn read_limited_body(mut incoming: Incoming, limit: usize) -> Result<Vec<u
 }
 
 fn build_rustls_config(tls: &TlsConfig) -> Result<ClientConfig> {
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     // Contract §1.3: explicitly enforce minimum TLS 1.2 (TLS 1.2 + TLS 1.3 only).
     let versions = &[&rustls::version::TLS13, &rustls::version::TLS12];
