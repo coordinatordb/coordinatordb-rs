@@ -12,8 +12,6 @@
 
 <p align="center">
   <a href="https://github.com/coordinatordb/coordinatordb-rs/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/coordinatordb/coordinatordb-rs/ci.yml?style=flat-square&label=build" alt="Build Status"></a>
-  <a href="https://crates.io/crates/coordinatordb"><img src="https://img.shields.io/crates/v/coordinatordb?style=flat-square" alt="crates.io"></a>
-  <a href="https://docs.rs/coordinatordb"><img src="https://img.shields.io/docsrs/coordinatordb?style=flat-square" alt="docs.rs"></a>
   <a href="https://coordinatordb.com/docs/clients/rust"><img src="https://img.shields.io/badge/docs-coordinatordb.com-0A66C2?style=flat-square" alt="Documentation"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Elastic%202.0-0A66C2?style=flat-square" alt="Elastic License 2.0"></a>
 </p>
@@ -35,14 +33,14 @@ The async Rust client (`coordinatordb`) for CoordinatorDB. It is built on `tokio
 ## Installation
 
 ```bash
-cargo add coordinatordb
+cargo add --git https://github.com/coordinatordb/coordinatordb-rs
 ```
 
 Or add to `Cargo.toml`:
 
 ```toml
 [dependencies]
-coordinatordb = "0.1"
+coordinatordb = { git = "https://github.com/coordinatordb/coordinatordb-rs" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
