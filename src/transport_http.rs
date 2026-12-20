@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::BufReader;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -30,7 +30,8 @@ use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme
 use crate::error::{parse_server_error, Error, Result};
 use crate::options::{merge_headers_case_insensitive, Endpoint, Options, TlsConfig};
 use crate::transport::{
-    BoxFuture, InsertRequest, SessionParams, Transport, TransportRequest, TransportResponse,
+    BoxFuture, InsertRequest, PingResult, SessionParams, Transport, TransportRequest,
+    TransportResponse,
 };
 use crate::tsv::ByteStream;
 
@@ -60,7 +61,7 @@ impl SessionPinStore {
     }
 
     fn get_and_touch(&self, session_id: &str) -> Option<usize> {
-        let mut map = self.entries.lock().unwrap();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if let Some((idx, exp)) = map.get_mut(session_id) {
             if *exp > now {
@@ -73,7 +74,7 @@ impl SessionPinStore {
     }
 
     fn pin(&self, session_id: &str, endpoint_idx: usize) {
-        let mut map = self.entries.lock().unwrap();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if map.len() >= self.max_entries {
             map.retain(|_, (_, exp)| *exp > now);
@@ -92,19 +93,65 @@ impl SessionPinStore {
     }
 
     fn forget(&self, session_id: &str) {
-        let mut map = self.entries.lock().unwrap();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         map.remove(session_id);
     }
 
     fn clear(&self) {
-        let mut map = self.entries.lock().unwrap();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         map.clear();
+    }
+}
+
+/// Connector wrapper enforcing `connect_timeout` across BOTH TCP dial and TLS handshake.
+#[derive(Clone)]
+struct TimeoutConnector<C> {
+    inner: C,
+    timeout: Option<Duration>,
+}
+
+impl<C> tower_service::Service<http::Uri> for TimeoutConnector<C>
+where
+    C: tower_service::Service<http::Uri> + Clone + Send + 'static,
+    C::Response: Send,
+    C::Future: Send + 'static,
+    C::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    type Response = C::Response;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+    type Future = Pin<
+        Box<
+            dyn std::future::Future<Output = std::result::Result<Self::Response, Self::Error>>
+                + Send,
+        >,
+    >;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
+        self.inner.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, dst: http::Uri) -> Self::Future {
+        let fut = self.inner.call(dst);
+        let timeout = self.timeout;
+        Box::pin(async move {
+            match timeout {
+                Some(dur) => match tokio::time::timeout(dur, fut).await {
+                    Ok(res) => res.map_err(Into::into),
+                    Err(_) => Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "connect / TLS handshake timed out",
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>),
+                },
+                None => fut.await.map_err(Into::into),
+            }
+        })
     }
 }
 
 /// Built-in HTTP/1.1 + Rustls transport implementing [`Transport`].
 pub struct HttpTransport {
-    client: HyperClient<HttpsConnector<HttpConnector>, BoxBody>,
+    client: HyperClient<TimeoutConnector<HttpsConnector<HttpConnector>>, BoxBody>,
     endpoints: Vec<Endpoint>,
     active_endpoint: AtomicUsize,
     pins: SessionPinStore,
@@ -135,11 +182,13 @@ impl HttpTransport {
         let endpoints = opts.resolve_endpoints()?;
         let tls_config = build_rustls_config(&opts.tls)?;
 
+        let connect_timeout = (!opts.connect_timeout.is_zero()).then_some(opts.connect_timeout);
+
         let mut http_connector = HttpConnector::new();
         http_connector.enforce_http(false);
         http_connector.set_nodelay(true);
-        if !opts.connect_timeout.is_zero() {
-            http_connector.set_connect_timeout(Some(opts.connect_timeout));
+        if let Some(ct) = connect_timeout {
+            http_connector.set_connect_timeout(Some(ct));
         }
 
         let https_connector = hyper_rustls::HttpsConnectorBuilder::new()
@@ -148,11 +197,16 @@ impl HttpTransport {
             .enable_http1()
             .wrap_connector(http_connector);
 
+        let connector = TimeoutConnector {
+            inner: https_connector,
+            timeout: connect_timeout,
+        };
+
         let client = HyperClient::builder(TokioExecutor::new())
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(32)
             .http1_title_case_headers(false)
-            .build(https_connector);
+            .build(connector);
 
         let basic_auth = if opts.auth.is_configured() {
             let raw = format!("{}:{}", opts.auth.username, opts.auth.password);
@@ -257,7 +311,8 @@ impl HttpTransport {
         })
     }
 
-    async fn ping_single(&self, idx: usize, timeout: Option<Duration>) -> Result<()> {
+    async fn ping_single(&self, idx: usize, timeout: Option<Duration>) -> Result<PingResult> {
+        let start = Instant::now();
         let ep = &self.endpoints[idx];
         let use_auth_liveness = self.basic_auth.is_some();
         let uri = if use_auth_liveness {
@@ -278,8 +333,19 @@ impl HttpTransport {
         let status = resp.status();
         check_not_redirect(status)?;
         if status.is_success() {
-            let _ = read_limited_body_with_deadline(resp.into_body(), 4096, deadline).await?;
-            return Ok(());
+            let body = read_limited_body_with_deadline(resp.into_body(), 4096, deadline).await?;
+            let trimmed = String::from_utf8_lossy(&body).trim().to_string();
+            let message = if trimmed.is_empty() {
+                "Ok.".to_string()
+            } else {
+                trimmed
+            };
+            return Ok(PingResult {
+                ok: true,
+                message,
+                latency: start.elapsed(),
+                endpoint: ep.base_url(),
+            });
         }
         let in_tx = parse_in_transaction_header(resp.headers());
         let body =
@@ -377,15 +443,15 @@ impl HttpTransport {
 }
 
 impl Transport for HttpTransport {
-    fn ping(&self, timeout: Option<Duration>) -> BoxFuture<'_, Result<()>> {
+    fn ping(&self, timeout: Option<Duration>) -> BoxFuture<'_, Result<PingResult>> {
         Box::pin(async move {
             let order = self.endpoint_order(None);
             let mut last_err = None;
             for idx in order {
                 match self.ping_single(idx, timeout).await {
-                    Ok(()) => {
+                    Ok(res) => {
                         self.active_endpoint.store(idx, Ordering::Relaxed);
-                        return Ok(());
+                        return Ok(res);
                     }
                     Err(err) => {
                         let failover = should_failover_error(&err, true);
@@ -435,12 +501,13 @@ impl Transport for HttpTransport {
     fn insert(&self, req: InsertRequest) -> BoxFuture<'_, Result<Option<bool>>> {
         Box::pin(async move {
             let order = self.endpoint_order(req.session.as_ref());
-            let idx = order.first().copied().ok_or_else(|| Error::Connection {
-                message: "no endpoints configured".to_string(),
-                pre_connect: true,
-                source: None,
-            })?;
-            let ep = &self.endpoints[idx];
+            if order.is_empty() {
+                return Err(Error::Connection {
+                    message: "no endpoints configured".to_string(),
+                    pre_connect: true,
+                    source: None,
+                });
+            }
 
             let mut query_pairs: Vec<(String, String)> = Vec::new();
             let omit_db = req.session.as_ref().is_some_and(|s| s.check);
@@ -464,51 +531,88 @@ impl Transport for HttpTransport {
             }
             query_pairs.push(("query".to_string(), req.query));
 
-            let uri = build_uri(ep, &query_pairs);
-            let body = stream_to_box_body(req.body);
-            let http_req = self.build_request(
-                Method::POST,
-                &uri,
-                &req.headers,
-                Some("application/octet-stream"),
-                true,
-                body,
-            )?;
+            let shared_body = Arc::new(Mutex::new(req.body));
+            let body_consumed = Arc::new(AtomicBool::new(false));
             let deadline = make_deadline(req.timeout.or(self.default_query_timeout));
-            let resp = self.send_with_deadline(http_req, deadline).await?;
+            let can_failover_session = req.session.as_ref().map_or(true, |s| !s.check);
+            let mut last_err = None;
 
-            let status = resp.status();
-            check_not_redirect(status)?;
-            let in_transaction = parse_in_transaction_header(resp.headers());
+            for idx in order {
+                let ep = &self.endpoints[idx];
+                let uri = build_uri(ep, &query_pairs);
+                let body =
+                    shared_stream_to_box_body(Arc::clone(&shared_body), Arc::clone(&body_consumed));
+                let http_req = self.build_request(
+                    Method::POST,
+                    &uri,
+                    &req.headers,
+                    Some("application/octet-stream"),
+                    true,
+                    body,
+                )?;
+                match self.send_with_deadline(http_req, deadline).await {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        check_not_redirect(status)?;
+                        let in_transaction = parse_in_transaction_header(resp.headers());
 
-            // Post-response session pinning (never pin before server responds).
-            if let Some(sess) = &req.session {
-                if status.is_success() || in_transaction.is_some() {
-                    self.pins.pin(&sess.session_id, idx);
+                        // Post-response session pinning (never pin before server responds).
+                        if let Some(sess) = &req.session {
+                            if status.is_success() || in_transaction.is_some() {
+                                self.pins.pin(&sess.session_id, idx);
+                            }
+                        }
+
+                        if !status.is_success() {
+                            let err_bytes = read_limited_body_with_deadline(
+                                resp.into_body(),
+                                MAX_ERROR_BODY_BYTES,
+                                deadline,
+                            )
+                            .await?;
+                            let err_text = String::from_utf8_lossy(&err_bytes);
+                            let err = Error::Server(parse_server_error(
+                                status.as_u16(),
+                                &err_text,
+                                in_transaction,
+                            ));
+                            let can_failover = can_failover_session
+                                && !body_consumed.load(Ordering::Acquire)
+                                && err.is_cluster_failover();
+                            last_err = Some(err);
+                            if can_failover {
+                                continue;
+                            }
+                            break;
+                        }
+
+                        // Drain response body and propagate any mid-stream error.
+                        let _ = read_limited_body_with_deadline(
+                            resp.into_body(),
+                            MAX_ERROR_BODY_BYTES,
+                            deadline,
+                        )
+                        .await?;
+                        self.active_endpoint.store(idx, Ordering::Relaxed);
+                        return Ok(in_transaction);
+                    }
+                    Err(err) => {
+                        let can_failover = can_failover_session
+                            && !body_consumed.load(Ordering::Acquire)
+                            && err.is_pre_connect();
+                        last_err = Some(err);
+                        if !can_failover {
+                            break;
+                        }
+                    }
                 }
             }
 
-            if !status.is_success() {
-                let err_bytes = read_limited_body_with_deadline(
-                    resp.into_body(),
-                    MAX_ERROR_BODY_BYTES,
-                    deadline,
-                )
-                .await?;
-                let err_text = String::from_utf8_lossy(&err_bytes);
-                return Err(Error::Server(parse_server_error(
-                    status.as_u16(),
-                    &err_text,
-                    in_transaction,
-                )));
-            }
-
-            // Drain response body and propagate any mid-stream error.
-            let _ =
-                read_limited_body_with_deadline(resp.into_body(), MAX_ERROR_BODY_BYTES, deadline)
-                    .await?;
-            self.active_endpoint.store(idx, Ordering::Relaxed);
-            Ok(in_transaction)
+            Err(last_err.unwrap_or_else(|| Error::Connection {
+                message: "no endpoints configured".to_string(),
+                pre_connect: true,
+                source: None,
+            }))
         })
     }
 
@@ -522,11 +626,10 @@ impl Transport for HttpTransport {
             let idx = self.pins.get_and_touch(&session_id).unwrap_or_else(|| {
                 self.active_endpoint.load(Ordering::Relaxed) % self.endpoints.len()
             });
-            self.pins.forget(&session_id);
 
             let ep = &self.endpoints[idx];
             let query_pairs = vec![
-                ("session_id".to_string(), session_id),
+                ("session_id".to_string(), session_id.clone()),
                 ("session_close".to_string(), "1".to_string()),
             ];
             let uri = build_uri(ep, &query_pairs);
@@ -540,14 +643,15 @@ impl Transport for HttpTransport {
                 read_limited_body_with_deadline(resp.into_body(), MAX_ERROR_BODY_BYTES, deadline)
                     .await?;
             if status.is_success() {
+                self.pins.forget(&session_id);
                 return Ok(());
             }
             let body_str = String::from_utf8_lossy(&body);
-            Err(Error::Server(parse_server_error(
-                status.as_u16(),
-                &body_str,
-                None,
-            )))
+            let err = Error::Server(parse_server_error(status.as_u16(), &body_str, None));
+            if !err.is_code(crate::error::ErrorCode::INVALID_TRANSACTION_STATE) {
+                self.pins.forget(&session_id);
+            }
+            Err(err)
         })
     }
 
@@ -628,22 +732,33 @@ fn full_body(bytes: Bytes) -> BoxBody {
         .boxed_unsync()
 }
 
-fn stream_to_box_body(stream: ByteStream) -> BoxBody {
-    struct MapFrameStream(ByteStream);
-    impl Stream for MapFrameStream {
+fn shared_stream_to_box_body(stream: Arc<Mutex<ByteStream>>, consumed: Arc<AtomicBool>) -> BoxBody {
+    struct SharedMapFrameStream {
+        stream: Arc<Mutex<ByteStream>>,
+        consumed: Arc<AtomicBool>,
+    }
+    impl Stream for SharedMapFrameStream {
         type Item = std::result::Result<Frame<Bytes>, std::io::Error>;
-        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            match self.0.as_mut().poll_next(cx) {
+        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let mut guard = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_mut().poll_next(cx) {
                 Poll::Pending => Poll::Pending,
-                Poll::Ready(None) => Poll::Ready(None),
-                Poll::Ready(Some(Ok(b))) => Poll::Ready(Some(Ok(Frame::data(b)))),
+                Poll::Ready(None) => {
+                    self.consumed.store(true, Ordering::Release);
+                    Poll::Ready(None)
+                }
+                Poll::Ready(Some(Ok(b))) => {
+                    self.consumed.store(true, Ordering::Release);
+                    Poll::Ready(Some(Ok(Frame::data(b))))
+                }
                 Poll::Ready(Some(Err(e))) => {
+                    self.consumed.store(true, Ordering::Release);
                     Poll::Ready(Some(Err(std::io::Error::other(e.to_string()))))
                 }
             }
         }
     }
-    StreamBody::new(MapFrameStream(stream)).boxed_unsync()
+    StreamBody::new(SharedMapFrameStream { stream, consumed }).boxed_unsync()
 }
 
 fn incoming_to_byte_stream(incoming: Incoming, deadline: Option<Instant>) -> ByteStream {

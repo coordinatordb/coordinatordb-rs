@@ -366,11 +366,114 @@ pub fn encode_tsv_cell(value: &Value) -> Result<Vec<u8>> {
         Value::Null => Ok(b"\\N".to_vec()),
         Value::String(s) => Ok(escape_tsv_bytes(s.as_bytes())),
         Value::Bytes(b) => Ok(escape_tsv_bytes(b)),
+        Value::Array(_) | Value::Map(_) | Value::Tuple(_) => {
+            let mut raw = Vec::new();
+            encode_tsv_composite_value(value, &mut raw)?;
+            Ok(escape_tsv_bytes(&raw))
+        }
         other => {
             let text = format_http_param(other)?;
             Ok(escape_tsv_bytes(text.as_bytes()))
         }
     }
+}
+
+fn encode_tsv_composite_value(value: &Value, out: &mut Vec<u8>) -> Result<()> {
+    match value {
+        Value::Array(items) => {
+            out.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                encode_tsv_composite_item(item, out)?;
+            }
+            out.push(b']');
+            Ok(())
+        }
+        Value::Map(entries) => {
+            out.push(b'{');
+            for (idx, (k, v)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                encode_tsv_composite_item(k, out)?;
+                out.push(b':');
+                encode_tsv_composite_item(v, out)?;
+            }
+            out.push(b'}');
+            Ok(())
+        }
+        Value::Tuple(items) => {
+            out.push(b'(');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                encode_tsv_composite_item(item, out)?;
+            }
+            out.push(b')');
+            Ok(())
+        }
+        _ => encode_tsv_composite_item(value, out),
+    }
+}
+
+fn encode_tsv_composite_item(value: &Value, out: &mut Vec<u8>) -> Result<()> {
+    match value {
+        Value::Null => {
+            out.extend_from_slice(b"NULL");
+            Ok(())
+        }
+        Value::String(s) | Value::Json(s) => {
+            push_single_quoted_bytes(s.as_bytes(), out);
+            Ok(())
+        }
+        Value::Bytes(b) => {
+            push_single_quoted_bytes(b, out);
+            Ok(())
+        }
+        Value::Date(d) => {
+            push_single_quoted_bytes(d.to_string().as_bytes(), out);
+            Ok(())
+        }
+        Value::Time(t) => {
+            push_single_quoted_bytes(t.as_str().as_bytes(), out);
+            Ok(())
+        }
+        Value::DateTime(dt) => {
+            push_single_quoted_bytes(dt.as_str().as_bytes(), out);
+            Ok(())
+        }
+        Value::Uuid(u) => {
+            push_single_quoted_bytes(u.to_string().as_bytes(), out);
+            Ok(())
+        }
+        Value::Array(_) | Value::Map(_) | Value::Tuple(_) => encode_tsv_composite_value(value, out),
+        other => {
+            let text = format_http_param(other)?;
+            out.extend_from_slice(text.as_bytes());
+            Ok(())
+        }
+    }
+}
+
+fn push_single_quoted_bytes(bytes: &[u8], out: &mut Vec<u8>) {
+    out.push(b'\'');
+    for &b in bytes {
+        match b {
+            0 => out.extend_from_slice(b"\\0"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\'' => out.extend_from_slice(b"\\'"),
+            other => out.push(other),
+        }
+    }
+    out.push(b'\'');
 }
 
 fn escape_tsv_bytes(bytes: &[u8]) -> Vec<u8> {
@@ -629,7 +732,13 @@ fn parse_composite_tuple(bytes: &[u8], col: &ColumnType, raw_strings: bool) -> R
         idx += 1;
         p.skip_ws();
         match p.peek() {
-            Some(b',') => p.pos += 1,
+            Some(b',') => {
+                p.pos += 1;
+                p.skip_ws();
+                if p.peek() == Some(b')') {
+                    break;
+                }
+            }
             Some(b')') => break,
             _ => return Err(Error::Decode("expected ',' or ')' in Tuple".into())),
         }

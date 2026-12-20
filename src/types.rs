@@ -249,13 +249,15 @@ impl ColumnType {
 }
 
 fn strip_wrapper<'a>(s: &'a str, wrapper: &str) -> Option<&'a str> {
-    if s.len() <= wrapper.len() + 2 {
+    let sb = s.as_bytes();
+    let wb = wrapper.as_bytes();
+    if sb.len() <= wb.len() + 2 {
         return None;
     }
-    if !s[..wrapper.len()].eq_ignore_ascii_case(wrapper) {
+    if !sb[..wb.len()].eq_ignore_ascii_case(wb) {
         return None;
     }
-    let rest = s[wrapper.len()..].trim_start();
+    let rest = s[wb.len()..].trim_start();
     if rest.starts_with('(') && rest.ends_with(')') {
         // Verify the opening '(' matches the final ')'.
         let bytes = rest.as_bytes();

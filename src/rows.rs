@@ -19,6 +19,29 @@ use crate::types::{
 /// Optional callback invoked once when a streaming response closes or is dropped.
 pub(crate) type OnCloseHook = Arc<dyn Fn() + Send + Sync>;
 
+/// RAII guard that runs an [`OnCloseHook`] when dropped unless explicitly disarmed.
+///
+/// Ensures future cancellation mid-flight never leaks active session stream slots.
+pub(crate) struct HookGuard(Option<OnCloseHook>);
+
+impl HookGuard {
+    pub(crate) fn new(hook: Option<OnCloseHook>) -> Self {
+        Self(hook)
+    }
+
+    pub(crate) fn disarm(mut self) -> Option<OnCloseHook> {
+        self.0.take()
+    }
+}
+
+impl Drop for HookGuard {
+    fn drop(&mut self) {
+        if let Some(hook) = self.0.take() {
+            hook();
+        }
+    }
+}
+
 /// Streaming raw byte cursor returned by `export_stream`.
 pub struct ExportStream {
     stream: Option<ByteStream>,
@@ -259,6 +282,20 @@ impl FromValue for i32 {
     }
 }
 
+impl FromValue for i16 {
+    fn from_value(value: &Value, raw: Option<&[u8]>) -> Result<Self> {
+        let v = i64::from_value(value, raw)?;
+        i16::try_from(v).map_err(|_| Error::Decode(format!("integer {v} overflows i16")))
+    }
+}
+
+impl FromValue for i8 {
+    fn from_value(value: &Value, raw: Option<&[u8]>) -> Result<Self> {
+        let v = i64::from_value(value, raw)?;
+        i8::try_from(v).map_err(|_| Error::Decode(format!("integer {v} overflows i8")))
+    }
+}
+
 impl FromValue for u64 {
     fn from_value(value: &Value, _raw: Option<&[u8]>) -> Result<Self> {
         match value {
@@ -270,6 +307,27 @@ impl FromValue for u64 {
             }
             other => Err(Error::Decode(format!("expected u64, got {other:?}"))),
         }
+    }
+}
+
+impl FromValue for u32 {
+    fn from_value(value: &Value, raw: Option<&[u8]>) -> Result<Self> {
+        let v = u64::from_value(value, raw)?;
+        u32::try_from(v).map_err(|_| Error::Decode(format!("integer {v} overflows u32")))
+    }
+}
+
+impl FromValue for u16 {
+    fn from_value(value: &Value, raw: Option<&[u8]>) -> Result<Self> {
+        let v = u64::from_value(value, raw)?;
+        u16::try_from(v).map_err(|_| Error::Decode(format!("integer {v} overflows u16")))
+    }
+}
+
+impl FromValue for u8 {
+    fn from_value(value: &Value, raw: Option<&[u8]>) -> Result<Self> {
+        let v = u64::from_value(value, raw)?;
+        u8::try_from(v).map_err(|_| Error::Decode(format!("integer {v} overflows u8")))
     }
 }
 
@@ -437,26 +495,34 @@ impl std::fmt::Debug for Rows {
 impl Rows {
     /// Parses the two header lines (`names`, `types`) of a `tsv_with_column_names_and_types` stream.
     ///
-    /// Rejects non-empty headerless TSV (`text/tab-separated-values` without `header=present`)
-    /// per `CLIENT_CONTRACT.md` §4.1.
+    /// Rejects non-TSV responses and non-empty headerless TSV (`text/tab-separated-values` without
+    /// `header=present`) per `CLIENT_CONTRACT.md` §4.1.
     pub(crate) async fn from_stream(
         stream: ByteStream,
         content_type: &str,
         raw_strings: bool,
         on_close: Option<OnCloseHook>,
     ) -> Result<Self> {
+        let guard = HookGuard::new(on_close);
         let mut reader = TsvLineReader::new(stream);
         let ct_lower = content_type.to_ascii_lowercase();
-        let is_headerless_tsv =
-            ct_lower.contains("text/tab-separated-values") && !ct_lower.contains("header=present");
+        let has_ct = !ct_lower.trim().is_empty();
+        let is_tsv = ct_lower.contains("text/tab-separated-values");
+
+        if has_ct && !is_tsv {
+            reader.close(0).await;
+            return Err(Error::Protocol(format!(
+                "query returned non-TSV content-type {content_type:?}; remove explicit FORMAT clause or use export_stream()"
+            )));
+        }
+
+        let is_headerless_tsv = has_ct && is_tsv && !ct_lower.contains("header=present");
 
         let name_line = match reader.read_line().await {
             Ok(Some(line)) => line,
             Ok(None) => {
                 reader.close(0).await;
-                if let Some(hook) = &on_close {
-                    hook();
-                }
+                drop(guard);
                 return Ok(Self {
                     reader,
                     columns: Arc::from([]),
@@ -469,18 +535,12 @@ impl Rows {
             }
             Err(err) => {
                 reader.close(0).await;
-                if let Some(hook) = &on_close {
-                    hook();
-                }
                 return Err(err);
             }
         };
 
         if is_headerless_tsv {
             reader.close(0).await;
-            if let Some(hook) = &on_close {
-                hook();
-            }
             return Err(Error::Protocol(format!(
                 "query returned headerless TSV ({content_type:?}, first line {:?}); remove explicit FORMAT clause or use export_stream()",
                 String::from_utf8_lossy(&name_line)
@@ -491,24 +551,26 @@ impl Rows {
             Ok(Some(line)) => line,
             Ok(None) => {
                 reader.close(0).await;
-                if let Some(hook) = &on_close {
-                    hook();
-                }
                 return Err(Error::Protocol(
                     "unexpected EOF while reading CoordinatorDB column types header".to_string(),
                 ));
             }
             Err(err) => {
                 reader.close(0).await;
-                if let Some(hook) = &on_close {
-                    hook();
-                }
                 return Err(err);
             }
         };
 
         let names = parse_header_line(&name_line);
         let raw_types = parse_header_line(&type_line);
+        if raw_types.len() != names.len() {
+            reader.close(0).await;
+            return Err(Error::Protocol(format!(
+                "mismatched TSV header column count: {} names vs {} types",
+                names.len(),
+                raw_types.len()
+            )));
+        }
         let mut cols = Vec::with_capacity(names.len());
         let mut name_index = HashMap::with_capacity(names.len());
         for (idx, name) in names.into_iter().enumerate() {
@@ -524,7 +586,7 @@ impl Rows {
             raw_strings,
             eof: false,
             closed: false,
-            on_close,
+            on_close: guard.disarm(),
         })
     }
 

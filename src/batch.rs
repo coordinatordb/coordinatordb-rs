@@ -252,7 +252,7 @@ impl Batch {
         let transport = Arc::clone(&self.transport);
         let task = tokio::spawn(async move { transport.insert(req).await });
         if let Some(slot) = &self.abort_slot {
-            *slot.lock().unwrap() = Some(task.abort_handle());
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(task.abort_handle());
         }
         self.tx = Some(tx);
         self.task = Some(task);
@@ -289,7 +289,7 @@ impl Batch {
             return Ok(());
         };
         if let Some(slot) = &self.abort_slot {
-            let _ = slot.lock().unwrap().take();
+            let _ = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         }
         let res = task.await.map_err(|e| Error::Connection {
             message: format!("batch upload task failed: {e}"),

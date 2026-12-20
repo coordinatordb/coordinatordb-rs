@@ -104,6 +104,11 @@ impl TlsConfig {
             || self.key_path.is_some()
             || self.key_pem.is_some()
     }
+
+    /// Returns `true` when TLS should be enabled (explicit `enabled = true` or custom CA/cert material set).
+    pub fn effective_enabled(&self) -> bool {
+        self.enabled || self.has_custom_material()
+    }
 }
 
 /// Opt-in automatic retry policy for safe/idempotent operations (`Ping` and stateless `ReadOnly` `GET`).
@@ -227,15 +232,16 @@ impl Options {
                 "ssl_cert and ssl_key must be configured together for mTLS".to_string(),
             ));
         }
-        if !self.tls.enabled && self.tls.has_custom_material() {
-            return Err(Error::InvalidConfig(
-                "TLS CA/certificate options cannot be combined with ssl=false".to_string(),
-            ));
-        }
 
+        let effective_tls = self.tls.effective_enabled();
         let norm_prefix = normalize_path_prefix(&self.path_prefix);
         let raw_addrs: Vec<String> = if self.addrs.is_empty() {
-            vec![format!("{DEFAULT_HOST}:{DEFAULT_PORT}")]
+            let port = if effective_tls {
+                DEFAULT_HTTPS_PORT
+            } else {
+                DEFAULT_PORT
+            };
+            vec![format!("{DEFAULT_HOST}:{port}")]
         } else {
             self.addrs.clone()
         };
@@ -246,7 +252,7 @@ impl Options {
             if trimmed.is_empty() {
                 return Err(Error::InvalidConfig("empty endpoint address".to_string()));
             }
-            let ep = parse_single_endpoint(trimmed, self.tls.enabled, &norm_prefix)?;
+            let ep = parse_single_endpoint(trimmed, effective_tls, &norm_prefix)?;
             endpoints.push(ep);
         }
         Ok(endpoints)
@@ -481,9 +487,10 @@ pub fn parse_dsn(dsn: &str) -> Result<Options> {
         }
     }
 
-    // Parse path segment as database name (must be single segment).
+    // Parse path segment as database name (must be single segment; optional single trailing slash allowed).
     if !raw_path.is_empty() && raw_path != "/" {
-        let stripped = raw_path.trim_start_matches('/');
+        let stripped = raw_path.strip_prefix('/').unwrap_or(raw_path);
+        let stripped = stripped.strip_suffix('/').unwrap_or(stripped);
         if stripped.contains('/') {
             return Err(Error::InvalidConfig(format!(
                 "multi-segment database path {raw_path:?} is invalid (use path_prefix for reverse proxies)"
@@ -658,7 +665,8 @@ pub fn parse_dsn(dsn: &str) -> Result<Options> {
 }
 
 fn strip_header_prefix(key: &str) -> Option<&str> {
-    if key.len() > 7 && key[..7].eq_ignore_ascii_case("header.") {
+    let bytes = key.as_bytes();
+    if bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"header.") {
         Some(&key[7..])
     } else {
         None

@@ -10,10 +10,10 @@ use crate::options::{parse_dsn, BatchOptions, Options, QueryOptions, SessionOpti
 use crate::rows::{drain_stream_checked, ExportStream, FromValue, Row, Rows};
 use crate::session::{encode_params, Session};
 use crate::sql::{
-    bind_positional_args, is_read_only_query, normalize_batch_insert_sql, prepare_for_format,
+    bind_positional_args, normalize_batch_insert_sql, prepare_for_format,
     prepare_for_tsv_with_types,
 };
-use crate::transport::{InsertRequest, RetryTransport, Transport, TransportRequest};
+use crate::transport::{InsertRequest, PingResult, RetryTransport, Transport, TransportRequest};
 use crate::transport_http::HttpTransport;
 use crate::tsv::ByteStream;
 use crate::tx::{run_tx_on_session, Tx};
@@ -71,12 +71,12 @@ impl Client {
     }
 
     /// Checks server reachability (`GET /ping`, or authenticated `GET /` when credentials are set).
-    pub async fn ping(&self) -> Result<()> {
+    pub async fn ping(&self) -> Result<PingResult> {
         self.ping_with_timeout(None).await
     }
 
     /// Checks server reachability with an optional explicit timeout.
-    pub async fn ping_with_timeout(&self, timeout: Option<Duration>) -> Result<()> {
+    pub async fn ping_with_timeout(&self, timeout: Option<Duration>) -> Result<PingResult> {
         self.transport.ping(timeout).await
     }
 
@@ -97,7 +97,7 @@ impl Client {
     /// Executes a SQL statement with [`QueryOptions`].
     pub async fn exec_with(&self, sql: &str, opts: QueryOptions) -> Result<()> {
         let bound_sql = bind_positional_args(sql, &opts.args)?;
-        let resp = self.send_execute(bound_sql, &opts, false).await?;
+        let resp = self.send_execute(bound_sql, &opts).await?;
         drain_stream_checked(resp.body).await
     }
 
@@ -110,7 +110,7 @@ impl Client {
     pub async fn query_with(&self, sql: &str, opts: QueryOptions) -> Result<Rows> {
         let bound_sql = bind_positional_args(sql, &opts.args)?;
         let prepared = prepare_for_tsv_with_types(&bound_sql);
-        let resp = self.send_execute(prepared, &opts, true).await?;
+        let resp = self.send_execute(prepared, &opts).await?;
         Rows::from_stream(resp.body, &resp.content_type, opts.raw_strings, None).await
     }
 
@@ -147,6 +147,11 @@ impl Client {
 
     /// Creates an O(1)-memory streaming [`Batch`] (`Format::SqlValues` default, or `Format::Tsv`).
     pub fn prepare_batch(&self, insert_sql: &str, opts: BatchOptions) -> Result<Batch> {
+        if self.options.read_only {
+            return Err(Error::InvalidConfig(
+                "cannot prepare_batch on a read-only client".to_string(),
+            ));
+        }
         let db = opts
             .database
             .clone()
@@ -180,7 +185,7 @@ impl Client {
         }
         let bound_sql = bind_positional_args(sql, &opts.args)?;
         let prepared = prepare_for_format(&bound_sql, format);
-        let resp = self.send_execute(prepared, &opts, true).await?;
+        let resp = self.send_execute(prepared, &opts).await?;
         Ok(ExportStream::new(resp.body, resp.content_type, None))
     }
 
@@ -203,6 +208,11 @@ impl Client {
         body: ByteStream,
         opts: QueryOptions,
     ) -> Result<()> {
+        if self.options.read_only || opts.read_only.unwrap_or(false) {
+            return Err(Error::InvalidConfig(
+                "cannot execute insert_stream in read-only mode".to_string(),
+            ));
+        }
         let query = normalize_batch_insert_sql(insert_sql, format)?;
         let encoded_params = encode_params(&opts.params)?;
         let req = InsertRequest {
@@ -271,12 +281,9 @@ impl Client {
         &self,
         sql: String,
         opts: &QueryOptions,
-        allow_get: bool,
     ) -> Result<crate::transport::TransportResponse> {
         let encoded_params = encode_params(&opts.params)?;
-        let read_only = allow_get
-            && opts.read_only.unwrap_or(self.options.read_only)
-            && is_read_only_query(&sql);
+        let read_only = self.options.read_only || opts.read_only.unwrap_or(false);
         let req = TransportRequest {
             database: opts
                 .database

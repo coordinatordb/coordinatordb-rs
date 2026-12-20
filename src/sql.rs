@@ -415,7 +415,7 @@ pub fn prepare_for_tsv_with_types(sql: &str) -> String {
 pub fn parse_use_database(sql: &str) -> Option<String> {
     let bytes = sql.as_bytes();
     let mut i = skip_ws_and_comments(bytes, 0);
-    if i + 3 > bytes.len() || !sql[i..i + 3].eq_ignore_ascii_case("USE") {
+    if i + 3 > bytes.len() || !bytes[i..i + 3].eq_ignore_ascii_case(b"USE") {
         return None;
     }
     i += 3;
@@ -628,7 +628,7 @@ pub fn extract_insert_column_list(sql: &str) -> Option<Vec<String>> {
     i = skip_ws_and_comments(bytes, i);
     // Optional INTO
     if i + 4 <= bytes.len()
-        && sql[i..i + 4].eq_ignore_ascii_case("INTO")
+        && bytes[i..i + 4].eq_ignore_ascii_case(b"INTO")
         && (i + 4 == bytes.len() || !bytes[i + 4].is_ascii_alphanumeric())
     {
         i = skip_ws_and_comments(bytes, i + 4);
@@ -790,7 +790,7 @@ pub fn format_sql_literal(value: &Value) -> Result<String> {
                     Ok("CAST('-inf' AS Float32)".to_string())
                 }
             } else {
-                Ok(format_finite_f64(f64::from(*v)))
+                Ok(format_finite_f32(*v))
             }
         }
         Value::Float64(v) => {
@@ -807,9 +807,10 @@ pub fn format_sql_literal(value: &Value) -> Result<String> {
             }
         }
         Value::Decimal(d) => {
-            if d.digit_count() > 15 {
-                let (p, s) = d.precision_and_scale();
-                Ok(format!("CAST('{}' AS Decimal({p}, {s}))", d.as_str()))
+            let (p, s) = d.precision_and_scale();
+            if s > 0 || d.digit_count() > 15 {
+                let prec = (d.digit_count() as u32).max(s + 1).max(p);
+                Ok(format!("CAST('{}' AS Decimal({prec}, {s}))", d.as_str()))
             } else {
                 Ok(d.as_str().to_string())
             }
@@ -824,7 +825,14 @@ pub fn format_sql_literal(value: &Value) -> Result<String> {
             out.push_str("')");
             Ok(out)
         }
-        Value::Date(d) => Ok(format!("to_date('{d}')")),
+        Value::Date(d) => {
+            let ymd = (d.year, d.month, d.day);
+            if ((1970, 1, 1)..=(2149, 6, 6)).contains(&ymd) {
+                Ok(format!("to_date('{d}')"))
+            } else {
+                Ok(format!("to_date32('{d}')"))
+            }
+        }
         Value::Time(t) => {
             if t.scale() == 0 {
                 Ok(format!("CAST('{}' AS Time)", t.as_str()))
@@ -834,7 +842,14 @@ pub fn format_sql_literal(value: &Value) -> Result<String> {
         }
         Value::DateTime(dt) => {
             if dt.scale() == 0 {
-                Ok(format!("CAST('{}' AS DateTime('UTC'))", dt.as_str()))
+                let s = dt.as_str();
+                if !s.starts_with('-')
+                    && ("1970-01-01 00:00:00"..="2106-02-07 06:28:15").contains(&s)
+                {
+                    Ok(format!("CAST('{s}' AS DateTime('UTC'))"))
+                } else {
+                    Ok(format!("CAST('{s}' AS DateTime64(0, 'UTC'))"))
+                }
             } else {
                 Ok(format!(
                     "CAST('{}' AS DateTime64({}, 'UTC'))",
@@ -872,15 +887,24 @@ pub fn format_sql_literal(value: &Value) -> Result<String> {
             Ok(out)
         }
         Value::Tuple(items) => {
-            let mut out = String::from("(");
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(", ");
+            if items.len() <= 1 {
+                let mut out = String::from("tuple(");
+                if let Some(item) = items.first() {
+                    out.push_str(&format_sql_literal(item)?);
                 }
-                out.push_str(&format_sql_literal(item)?);
+                out.push(')');
+                Ok(out)
+            } else {
+                let mut out = String::from("(");
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&format_sql_literal(item)?);
+                }
+                out.push(')');
+                Ok(out)
             }
-            out.push(')');
-            Ok(out)
         }
         Value::Json(raw) => Ok(quote_sql_string(raw)),
     }
@@ -900,7 +924,7 @@ pub fn format_http_param(value: &Value) -> Result<String> {
             validate_bigint(trimmed)?;
             Ok(trimmed.to_string())
         }
-        Value::Float32(v) => Ok(format_param_float(f64::from(*v))),
+        Value::Float32(v) => Ok(format_param_f32(*v)),
         Value::Float64(v) => Ok(format_param_float(*v)),
         Value::Decimal(d) => Ok(d.as_str().to_string()),
         Value::String(s) => Ok(s.clone()),
@@ -956,6 +980,14 @@ fn format_composite_param_item(value: &Value) -> Result<String> {
     match value {
         Value::Null => Ok("NULL".to_string()),
         Value::String(s) | Value::Json(s) => Ok(quote_sql_string(s)),
+        Value::Bytes(bytes) => {
+            let s = std::str::from_utf8(bytes).map_err(|_| {
+                Error::InvalidConfig(
+                    "non-UTF-8 binary bytes cannot be encoded in HTTP param_<name>; use SQL literal hex_decode(...) or FORMAT sql_values".into(),
+                )
+            })?;
+            Ok(quote_sql_string(s))
+        }
         Value::Date(d) => Ok(quote_sql_string(&d.to_string())),
         Value::Time(t) => Ok(quote_sql_string(t.as_str())),
         Value::DateTime(dt) => Ok(quote_sql_string(dt.as_str())),
@@ -983,6 +1015,29 @@ pub fn quote_sql_string(s: &str) -> String {
     }
     out.push('\'');
     out
+}
+
+fn format_finite_f32(v: f32) -> String {
+    let s = v.to_string();
+    if s == "-0" {
+        "0".to_string()
+    } else {
+        s
+    }
+}
+
+fn format_param_f32(v: f32) -> String {
+    if v.is_nan() {
+        "nan".to_string()
+    } else if v.is_infinite() {
+        if v.is_sign_positive() {
+            "inf".to_string()
+        } else {
+            "-inf".to_string()
+        }
+    } else {
+        format_finite_f32(v)
+    }
 }
 
 fn format_finite_f64(v: f64) -> String {

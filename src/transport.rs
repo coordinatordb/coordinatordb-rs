@@ -13,6 +13,19 @@ use crate::tsv::ByteStream;
 /// Boxed future alias used by object-safe [`Transport`] methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Result returned by [`Transport::ping`], [`crate::Client::ping`], and [`crate::Client::ping_with_timeout`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PingResult {
+    /// Always `true` on a successful ping response.
+    pub ok: bool,
+    /// Trimmed response body text (defaults to `"Ok."` if the 200 OK body is empty).
+    pub message: String,
+    /// Elapsed round-trip latency of the successful ping attempt.
+    pub latency: Duration,
+    /// Base URL of the responding endpoint (e.g. `"http://127.0.0.1:24702"`).
+    pub endpoint: String,
+}
+
 /// Stateful HTTP session parameters attached to a transport request.
 #[derive(Debug, Clone)]
 pub struct SessionParams {
@@ -100,7 +113,7 @@ impl std::fmt::Debug for TransportResponse {
 /// (OpenTelemetry tracing, metrics, structured logging, or unit-test mocks).
 pub trait Transport: Send + Sync + std::fmt::Debug {
     /// Checks server reachability (`GET /ping` without auth, or `GET /` when credentials are configured).
-    fn ping(&self, timeout: Option<Duration>) -> BoxFuture<'_, Result<()>>;
+    fn ping(&self, timeout: Option<Duration>) -> BoxFuture<'_, Result<PingResult>>;
 
     /// Executes a SQL query or statement and returns a streaming [`TransportResponse`].
     fn execute(&self, req: TransportRequest) -> BoxFuture<'_, Result<TransportResponse>>;
@@ -152,12 +165,12 @@ impl RetryTransport {
 }
 
 impl Transport for RetryTransport {
-    fn ping(&self, timeout: Option<Duration>) -> BoxFuture<'_, Result<()>> {
+    fn ping(&self, timeout: Option<Duration>) -> BoxFuture<'_, Result<PingResult>> {
         Box::pin(async move {
             let mut attempt = 0u32;
             loop {
                 match self.inner.ping(timeout).await {
-                    Ok(()) => return Ok(()),
+                    Ok(res) => return Ok(res),
                     Err(err) if attempt < self.policy.max_retries && should_retry_safe(&err) => {
                         let delay = self.backoff_delay(attempt);
                         attempt += 1;

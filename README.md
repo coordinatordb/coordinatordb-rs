@@ -62,7 +62,8 @@ async fn main() -> coordinatordb::Result<()> {
     opts.query_timeout = Some(Duration::from_secs(30));
 
     let client = Client::open(opts)?;
-    client.ping().await?;
+    let ping = client.ping().await?;
+    println!("Connected to {} ({} in {:?})", ping.endpoint, ping.message, ping.latency);
 
     client
         .exec(

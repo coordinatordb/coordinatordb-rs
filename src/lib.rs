@@ -12,11 +12,14 @@
 //! # Quick Start
 //!
 //! ```no_run
-//! use coordinatordb::{BatchOptions, Client, Decimal, Format, QueryOptions, TxOptions, Value};
+//! use coordinatordb::{BatchOptions, Client, Decimal, Format, PingResult, QueryOptions, TxOptions, Value};
 //!
 //! # async fn example() -> coordinatordb::Result<()> {
 //! let client = Client::open_dsn("coordinatordb://127.0.0.1:24702/default")?;
-//! client.ping().await?;
+//! let ping: PingResult = client.ping().await?;
+//! assert!(ping.ok);
+//! assert_eq!(ping.message, "Ok.");
+//! assert!(ping.endpoint.contains("127.0.0.1:24702"));
 //!
 //! client.exec("CREATE TABLE IF NOT EXISTS events (id UInt64, amount Decimal(12, 2)) ORDER BY id").await?;
 //!
@@ -61,8 +64,8 @@ pub use options::{
 pub use rows::{ExportStream, FromValue, Row, Rows};
 pub use session::Session;
 pub use transport::{
-    BoxFuture, InsertRequest, RetryTransport, SessionParams, Transport, TransportRequest,
-    TransportResponse,
+    BoxFuture, InsertRequest, PingResult, RetryTransport, SessionParams, Transport,
+    TransportRequest, TransportResponse,
 };
 pub use transport_http::HttpTransport;
 pub use tsv::ByteStream;

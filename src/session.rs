@@ -1,12 +1,12 @@
 //! Stateful HTTP sessions (`Session`) with UUIDv4 `session_id`, `session_check=1`,
 //! `X-CoordinatorDB-In-Transaction` tracking, active streaming guard (`Error::SessionBusy`),
-//! and safe stream teardown before `session_close=1`.
+//! cancellation-safe resource guards, and safe stream teardown before `session_close=1`.
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 use futures_core::Stream;
@@ -17,7 +17,9 @@ use crate::format::Format;
 use crate::options::{
     merge_headers_case_insensitive, BatchOptions, QueryOptions, SessionOptions, TxOptions,
 };
-use crate::rows::{drain_stream_checked, ExportStream, FromValue, OnCloseHook, Row, Rows};
+use crate::rows::{
+    drain_stream_checked, ExportStream, FromValue, HookGuard, OnCloseHook, Row, Rows,
+};
 use crate::sql::{
     bind_positional_args, format_http_param, normalize_batch_insert_sql, parse_use_database,
     prepare_for_format, prepare_for_tsv_with_types, quote_identifier,
@@ -27,9 +29,18 @@ use crate::tsv::ByteStream;
 use crate::tx::Tx;
 use crate::types::Uuid;
 
+#[derive(Default)]
+struct AbortableStreamState {
+    stream: Option<ByteStream>,
+    waker: Option<Waker>,
+    aborted: bool,
+    aborted_notified: bool,
+}
+
 /// Shared abortable stream slot so `Session::close()` can drop an open streaming HTTP response
-/// OR abort an in-flight streaming [`Batch`] immediately BEFORE sending `session_close=1` (`H-3`).
-type SharedStreamSlot = Arc<Mutex<Option<ByteStream>>>;
+/// OR abort an in-flight streaming [`Batch`] immediately BEFORE sending `session_close=1` (`H-3`),
+/// waking any pending reader with [`Error::SessionClosed`].
+type SharedStreamSlot = Arc<Mutex<AbortableStreamState>>;
 
 struct ActiveResource {
     stream: SharedStreamSlot,
@@ -37,9 +48,24 @@ struct ActiveResource {
 }
 
 impl ActiveResource {
-    fn abort(&self) {
-        let _ = self.stream.lock().unwrap().take();
-        if let Some(handle) = self.batch_abort.lock().unwrap().take() {
+    fn abort(&self, mark_session_closed: bool) {
+        let (dropped_stream, waker) = {
+            let mut state = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+            if mark_session_closed {
+                state.aborted = true;
+            }
+            (state.stream.take(), state.waker.take())
+        };
+        drop(dropped_stream);
+        if let Some(w) = waker {
+            w.wake();
+        }
+        if let Some(handle) = self
+            .batch_abort
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             handle.abort();
         }
     }
@@ -52,9 +78,30 @@ struct AbortableByteStream {
 impl Stream for AbortableByteStream {
     type Item = Result<Bytes>;
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let mut guard = self.slot.lock().unwrap();
-        match guard.as_mut() {
-            Some(inner) => inner.as_mut().poll_next(cx),
+        let mut state = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if state.aborted {
+            state.stream = None;
+            state.waker = None;
+            if !state.aborted_notified {
+                state.aborted_notified = true;
+                return Poll::Ready(Some(Err(Error::SessionClosed)));
+            }
+            return Poll::Ready(None);
+        }
+        match state.stream.as_mut() {
+            Some(inner) => match inner.as_mut().poll_next(cx) {
+                Poll::Pending => {
+                    state.waker = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+                Poll::Ready(item) => {
+                    state.waker = None;
+                    if item.is_none() {
+                        state.stream = None;
+                    }
+                    Poll::Ready(item)
+                }
+            },
             None => Poll::Ready(None),
         }
     }
@@ -89,51 +136,52 @@ impl std::fmt::Debug for SessionInner {
 }
 
 impl SessionInner {
-    fn acquire_active_resource(self: &Arc<Self>) -> Result<(Arc<ActiveResource>, OnCloseHook)> {
+    fn acquire_active_resource(self: &Arc<Self>) -> Result<(Arc<ActiveResource>, HookGuard)> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Error::SessionClosed);
         }
-        let mut active = self.active_stream.lock().unwrap();
+        let mut active = self.active_stream.lock().unwrap_or_else(|e| e.into_inner());
         if active.is_some() {
             return Err(Error::SessionBusy);
         }
         let res = Arc::new(ActiveResource {
-            stream: Arc::new(Mutex::new(None)),
+            stream: Arc::new(Mutex::new(AbortableStreamState::default())),
             batch_abort: Arc::new(Mutex::new(None)),
         });
         *active = Some(Arc::clone(&res));
         let weak = Arc::downgrade(self);
         let res_for_hook = Arc::clone(&res);
         let hook: OnCloseHook = Arc::new(move || {
-            res_for_hook.abort();
+            res_for_hook.abort(false);
             if let Some(inner) = weak.upgrade() {
-                let mut g = inner.active_stream.lock().unwrap();
+                let mut g = inner
+                    .active_stream
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 if g.as_ref().is_some_and(|s| Arc::ptr_eq(s, &res_for_hook)) {
                     *g = None;
                 }
             }
         });
-        Ok((res, hook))
+        Ok((res, HookGuard::new(Some(hook))))
     }
 
-    fn acquire_stream_slot(self: &Arc<Self>) -> Result<(SharedStreamSlot, OnCloseHook)> {
-        let (res, hook) = self.acquire_active_resource()?;
-        Ok((Arc::clone(&res.stream), hook))
+    fn acquire_stream_slot(self: &Arc<Self>) -> Result<(SharedStreamSlot, HookGuard)> {
+        let (res, guard) = self.acquire_active_resource()?;
+        Ok((Arc::clone(&res.stream), guard))
     }
 
-    fn ensure_not_busy_or_closed(&self) -> Result<()> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(Error::SessionClosed);
-        }
-        if self.active_stream.lock().unwrap().is_some() {
-            return Err(Error::SessionBusy);
-        }
-        Ok(())
-    }
-
-    fn abort_active_stream(&self) {
-        if let Some(res) = self.active_stream.lock().unwrap().take() {
-            res.abort();
+    fn abort_active_stream(&self) -> bool {
+        if let Some(res) = self
+            .active_stream
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            res.abort(true);
+            true
+        } else {
+            false
         }
     }
 
@@ -215,7 +263,7 @@ impl Session {
 
     /// Executes a SQL statement with [`QueryOptions`], propagating any mid-stream HTTP body errors (`H-1`).
     pub async fn exec_with(&self, sql: &str, opts: QueryOptions) -> Result<()> {
-        self.inner.ensure_not_busy_or_closed()?;
+        let (slot, _guard) = self.inner.acquire_stream_slot()?;
         let bound_sql = bind_positional_args(sql, &opts.args)?;
         let use_db = parse_use_database(&bound_sql);
         let final_sql = match &use_db {
@@ -223,13 +271,38 @@ impl Session {
             None => bound_sql,
         };
         let resp = self.send_execute(final_sql, &opts, false).await?;
-        let drain_res = drain_stream_checked(resp.body).await;
+        install_stream(&slot, resp.body);
+        let abortable: ByteStream = Box::pin(AbortableByteStream { slot });
+        let drain_res = drain_stream_checked(abortable).await;
         if drain_res.is_ok() {
             if let Some(db) = use_db {
-                *self.inner.database.lock().unwrap() = db;
+                *self
+                    .inner
+                    .database
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = db;
             }
         }
         drain_res
+    }
+
+    /// Internal helper used by [`Tx`] for transaction control statements (`BEGIN [READ ONLY]`,
+    /// `COMMIT`, `ROLLBACK`, `SAVEPOINT`, etc.), which MUST always be sent via `POST` even on a
+    /// read-only session.
+    pub(crate) async fn exec_control(
+        &self,
+        sql: &str,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let (slot, _guard) = self.inner.acquire_stream_slot()?;
+        let opts = QueryOptions {
+            headers: headers.clone(),
+            ..QueryOptions::default()
+        };
+        let resp = self.send_execute(sql.to_string(), &opts, true).await?;
+        install_stream(&slot, resp.body);
+        let abortable: ByteStream = Box::pin(AbortableByteStream { slot });
+        drain_stream_checked(abortable).await
     }
 
     /// Executes a query and returns an O(1)-memory streaming [`Rows`] cursor.
@@ -239,25 +312,19 @@ impl Session {
 
     /// Executes a query with [`QueryOptions`] and returns a streaming [`Rows`] cursor.
     pub async fn query_with(&self, sql: &str, opts: QueryOptions) -> Result<Rows> {
-        let (slot, hook) = self.inner.acquire_stream_slot()?;
-        let bound_sql = match bind_positional_args(sql, &opts.args) {
-            Ok(s) => s,
-            Err(e) => {
-                hook();
-                return Err(e);
-            }
-        };
+        let (slot, guard) = self.inner.acquire_stream_slot()?;
+        let bound_sql = bind_positional_args(sql, &opts.args)?;
         let prepared = prepare_for_tsv_with_types(&bound_sql);
-        let resp = match self.send_execute(prepared, &opts, true).await {
-            Ok(r) => r,
-            Err(e) => {
-                hook();
-                return Err(e);
-            }
-        };
-        *slot.lock().unwrap() = Some(resp.body);
+        let resp = self.send_execute(prepared, &opts, false).await?;
+        install_stream(&slot, resp.body);
         let abortable: ByteStream = Box::pin(AbortableByteStream { slot });
-        Rows::from_stream(abortable, &resp.content_type, opts.raw_strings, Some(hook)).await
+        Rows::from_stream(
+            abortable,
+            &resp.content_type,
+            opts.raw_strings,
+            guard.disarm(),
+        )
+        .await
     }
 
     /// Executes a query and collects all rows into memory.
@@ -304,25 +371,17 @@ impl Session {
                 format.as_str()
             )));
         }
-        let (slot, hook) = self.inner.acquire_stream_slot()?;
-        let bound_sql = match bind_positional_args(sql, &opts.args) {
-            Ok(s) => s,
-            Err(e) => {
-                hook();
-                return Err(e);
-            }
-        };
+        let (slot, guard) = self.inner.acquire_stream_slot()?;
+        let bound_sql = bind_positional_args(sql, &opts.args)?;
         let prepared = prepare_for_format(&bound_sql, format);
-        let resp = match self.send_execute(prepared, &opts, true).await {
-            Ok(r) => r,
-            Err(e) => {
-                hook();
-                return Err(e);
-            }
-        };
-        *slot.lock().unwrap() = Some(resp.body);
+        let resp = self.send_execute(prepared, &opts, false).await?;
+        install_stream(&slot, resp.body);
         let abortable: ByteStream = Box::pin(AbortableByteStream { slot });
-        Ok(ExportStream::new(abortable, resp.content_type, Some(hook)))
+        Ok(ExportStream::new(
+            abortable,
+            resp.content_type,
+            guard.disarm(),
+        ))
     }
 
     /// Streams raw bytes into `INSERT ... FORMAT <format>` within this session.
@@ -333,25 +392,22 @@ impl Session {
         body: ByteStream,
         opts: QueryOptions,
     ) -> Result<()> {
-        let (_slot, hook) = self.inner.acquire_stream_slot()?;
-        let query = match normalize_batch_insert_sql(insert_sql, format) {
-            Ok(q) => q,
-            Err(e) => {
-                hook();
-                return Err(e);
-            }
-        };
-        let encoded_params = match encode_params(&opts.params) {
-            Ok(p) => p,
-            Err(e) => {
-                hook();
-                return Err(e);
-            }
-        };
+        if self.inner.default_read_only || opts.read_only.unwrap_or(false) {
+            return Err(Error::InvalidConfig(
+                "cannot execute insert_stream in read-only mode".to_string(),
+            ));
+        }
+        let (_slot, _guard) = self.inner.acquire_stream_slot()?;
+        let query = normalize_batch_insert_sql(insert_sql, format)?;
+        let encoded_params = encode_params(&opts.params)?;
         let headers = merge_headers_case_insensitive([&self.inner.session_headers, &opts.headers]);
-        let db = opts
-            .database
-            .unwrap_or_else(|| self.inner.database.lock().unwrap().clone());
+        let db = opts.database.unwrap_or_else(|| {
+            self.inner
+                .database
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        });
         let req = InsertRequest {
             database: db,
             query,
@@ -362,7 +418,6 @@ impl Session {
             body,
         };
         let res = self.inner.transport.insert(req).await;
-        hook();
         match res {
             Ok(in_tx) => {
                 self.inner.update_state(in_tx, true);
@@ -379,18 +434,26 @@ impl Session {
 
     /// Creates a streaming [`Batch`] bound to this stateful session.
     pub fn prepare_batch(&self, insert_sql: &str, opts: BatchOptions) -> Result<Batch> {
-        let (res, hook) = self.inner.acquire_active_resource()?;
+        if self.inner.default_read_only {
+            return Err(Error::InvalidConfig(
+                "cannot prepare_batch on a read-only session".to_string(),
+            ));
+        }
+        let (res, guard) = self.inner.acquire_active_resource()?;
         let abort_slot = Arc::clone(&res.batch_abort);
         let headers = merge_headers_case_insensitive([&self.inner.session_headers, &opts.headers]);
-        let db = opts
-            .database
-            .clone()
-            .unwrap_or_else(|| self.inner.database.lock().unwrap().clone());
+        let db = opts.database.clone().unwrap_or_else(|| {
+            self.inner
+                .database
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        });
         let inner = Arc::clone(&self.inner);
         let on_in_tx = Arc::new(move |in_tx: Option<bool>, ok: bool| {
             inner.update_state(in_tx, ok);
         });
-        match Batch::new(
+        let batch = Batch::new(
             Arc::clone(&self.inner.transport),
             db,
             insert_sql,
@@ -398,29 +461,30 @@ impl Session {
             headers,
             Some(self.inner.session_params()),
             Some(on_in_tx),
-            Some(hook),
+            guard.disarm(),
             Some(abort_slot),
-        ) {
-            Ok(batch) => Ok(batch),
-            Err(err) => {
-                self.inner.abort_active_stream();
-                Err(err)
-            }
-        }
+        )?;
+        Ok(batch)
     }
 
     /// Starts an interactive MVCC transaction on this existing session (borrowing the session).
-    pub async fn begin_tx(&self, opts: TxOptions) -> Result<Tx> {
+    pub async fn begin_tx(&self, mut opts: TxOptions) -> Result<Tx> {
+        if self.inner.default_read_only {
+            opts.read_only = true;
+        }
         Tx::begin(self.clone(), false, opts).await
     }
 
     /// Runs an interactive transaction closure on this session, with optional `max_retries` on
     /// `TRANSACTION_CONFLICT` (`1110`, HTTP `409`).
-    pub async fn tx<F, Fut, T>(&self, opts: TxOptions, f: F) -> Result<T>
+    pub async fn tx<F, Fut, T>(&self, mut opts: TxOptions, f: F) -> Result<T>
     where
         F: FnMut(Tx) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
+        if self.inner.default_read_only {
+            opts.read_only = true;
+        }
         crate::tx::run_tx_on_session(self.clone(), false, opts, f).await
     }
 
@@ -431,37 +495,63 @@ impl Session {
             return Ok(());
         }
         // Contract §3.6 (H-3): drop any active streaming response BEFORE sending session_close=1.
-        self.inner.abort_active_stream();
+        let aborted_active = self.inner.abort_active_stream();
 
         if !self.inner.started.load(Ordering::Acquire) {
             return Ok(());
         }
         self.inner.in_transaction.store(false, Ordering::Release);
-        self.inner
-            .transport
-            .close_session(
-                self.inner.session_id.clone(),
-                self.inner.session_headers.clone(),
-                None,
-            )
-            .await
+        // When we just aborted an active HTTP stream, the server may take a few milliseconds
+        // to observe the closed socket and release the session reservation before accepting
+        // `session_close=1`. Retry briefly on `INVALID_TRANSACTION_STATE` in that case.
+        let max_attempts = if aborted_active { 12u32 } else { 1u32 };
+        let mut delay = std::time::Duration::from_millis(5);
+        for attempt in 0..max_attempts {
+            match self
+                .inner
+                .transport
+                .close_session(
+                    self.inner.session_id.clone(),
+                    self.inner.session_headers.clone(),
+                    None,
+                )
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if aborted_active
+                        && attempt + 1 < max_attempts
+                        && err.is_code(crate::error::ErrorCode::INVALID_TRANSACTION_STATE) =>
+                {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(std::time::Duration::from_millis(100));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
     }
 
     async fn send_execute(
         &self,
         sql: String,
         opts: &QueryOptions,
-        allow_get: bool,
+        force_post_control: bool,
     ) -> Result<crate::transport::TransportResponse> {
         let encoded_params = encode_params(&opts.params)?;
-        let read_only = allow_get
-            && opts.read_only.unwrap_or(self.inner.default_read_only)
-            && crate::sql::is_read_only_query(&sql);
+        let read_only = if force_post_control {
+            false
+        } else {
+            self.inner.default_read_only || opts.read_only.unwrap_or(false)
+        };
         let headers = merge_headers_case_insensitive([&self.inner.session_headers, &opts.headers]);
-        let db = opts
-            .database
-            .clone()
-            .unwrap_or_else(|| self.inner.database.lock().unwrap().clone());
+        let db = opts.database.clone().unwrap_or_else(|| {
+            self.inner
+                .database
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        });
         let req = TransportRequest {
             database: db,
             sql,
@@ -483,6 +573,13 @@ impl Session {
                 Err(err)
             }
         }
+    }
+}
+
+fn install_stream(slot: &SharedStreamSlot, body: ByteStream) {
+    let mut state = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if !state.aborted {
+        state.stream = Some(body);
     }
 }
 

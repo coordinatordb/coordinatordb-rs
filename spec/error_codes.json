@@ -987,14 +987,14 @@
       "code": 6003,
       "name": "TOO_MANY_QUERIES",
       "category": "resource_limit",
-      "http_status": 400,
+      "http_status": 503,
       "retryable": true
     },
     {
       "code": 6004,
       "name": "TOO_MANY_CONNECTIONS",
       "category": "resource_limit",
-      "http_status": 400,
+      "http_status": 503,
       "retryable": true
     },
     {

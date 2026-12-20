@@ -1,6 +1,7 @@
 //! Interactive MVCC ACID transactions (`Tx`) with savepoints, strict isolation validation,
 //! safe commit failure rollback (`H-2`), and callback-level `TRANSACTION_CONFLICT` retries.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +9,7 @@ use std::time::Duration;
 use crate::batch::Batch;
 use crate::error::{Error, ErrorCode, Result};
 use crate::format::Format;
-use crate::options::{BatchOptions, QueryOptions, TxOptions};
+use crate::options::{merge_headers_case_insensitive, BatchOptions, QueryOptions, TxOptions};
 use crate::rows::{ExportStream, FromValue, Row, Rows};
 use crate::session::Session;
 use crate::sql::quote_identifier;
@@ -19,6 +20,8 @@ use crate::tsv::ByteStream;
 struct TxInner {
     session: Session,
     owns_session: bool,
+    read_only: bool,
+    headers: BTreeMap<String, String>,
     done: AtomicBool,
 }
 
@@ -42,7 +45,7 @@ impl Tx {
         } else {
             "BEGIN"
         };
-        if let Err(err) = session.exec(begin_sql).await {
+        if let Err(err) = session.exec_control(begin_sql, &opts.headers).await {
             if owns_session {
                 let _ = session.close().await;
             }
@@ -52,6 +55,8 @@ impl Tx {
             inner: Arc::new(TxInner {
                 session,
                 owns_session,
+                read_only: opts.read_only,
+                headers: opts.headers,
                 done: AtomicBool::new(false),
             }),
         })
@@ -74,6 +79,16 @@ impl Tx {
         Ok(())
     }
 
+    fn apply_query_opts(&self, mut opts: QueryOptions) -> QueryOptions {
+        if !self.inner.headers.is_empty() {
+            opts.headers = merge_headers_case_insensitive([&self.inner.headers, &opts.headers]);
+        }
+        if self.inner.read_only {
+            opts.read_only = Some(true);
+        }
+        opts
+    }
+
     /// Executes a SQL statement within this transaction.
     pub async fn exec(&self, sql: &str) -> Result<()> {
         self.exec_with(sql, QueryOptions::default()).await
@@ -82,6 +97,7 @@ impl Tx {
     /// Executes a SQL statement with [`QueryOptions`] within this transaction.
     pub async fn exec_with(&self, sql: &str, opts: QueryOptions) -> Result<()> {
         self.ensure_open()?;
+        let opts = self.apply_query_opts(opts);
         self.inner.session.exec_with(sql, opts).await
     }
 
@@ -93,6 +109,7 @@ impl Tx {
     /// Executes a query with [`QueryOptions`] within this transaction.
     pub async fn query_with(&self, sql: &str, opts: QueryOptions) -> Result<Rows> {
         self.ensure_open()?;
+        let opts = self.apply_query_opts(opts);
         self.inner.session.query_with(sql, opts).await
     }
 
@@ -104,6 +121,7 @@ impl Tx {
     /// Executes a query with [`QueryOptions`] within this transaction and collects all rows.
     pub async fn query_all_with(&self, sql: &str, opts: QueryOptions) -> Result<Vec<Row>> {
         self.ensure_open()?;
+        let opts = self.apply_query_opts(opts);
         self.inner.session.query_all_with(sql, opts).await
     }
 
@@ -119,6 +137,7 @@ impl Tx {
         opts: QueryOptions,
     ) -> Result<T> {
         self.ensure_open()?;
+        let opts = self.apply_query_opts(opts);
         self.inner.session.query_scalar_with(sql, opts).await
     }
 
@@ -130,6 +149,7 @@ impl Tx {
         opts: QueryOptions,
     ) -> Result<ExportStream> {
         self.ensure_open()?;
+        let opts = self.apply_query_opts(opts);
         self.inner.session.export_stream(sql, format, opts).await
     }
 
@@ -142,6 +162,7 @@ impl Tx {
         opts: QueryOptions,
     ) -> Result<()> {
         self.ensure_open()?;
+        let opts = self.apply_query_opts(opts);
         self.inner
             .session
             .insert_stream(insert_sql, format, body, opts)
@@ -149,8 +170,16 @@ impl Tx {
     }
 
     /// Creates a streaming [`Batch`] bound to this transaction.
-    pub fn prepare_batch(&self, insert_sql: &str, opts: BatchOptions) -> Result<Batch> {
+    pub fn prepare_batch(&self, insert_sql: &str, mut opts: BatchOptions) -> Result<Batch> {
         self.ensure_open()?;
+        if self.inner.read_only {
+            return Err(Error::InvalidConfig(
+                "cannot prepare_batch inside a read-only transaction".to_string(),
+            ));
+        }
+        if !self.inner.headers.is_empty() {
+            opts.headers = merge_headers_case_insensitive([&self.inner.headers, &opts.headers]);
+        }
         self.inner.session.prepare_batch(insert_sql, opts)
     }
 
@@ -158,7 +187,10 @@ impl Tx {
     pub async fn savepoint(&self, name: &str) -> Result<()> {
         self.ensure_open()?;
         let ident = validate_savepoint_name(name)?;
-        self.inner.session.exec(&format!("SAVEPOINT {ident}")).await
+        self.inner
+            .session
+            .exec_control(&format!("SAVEPOINT {ident}"), &self.inner.headers)
+            .await
     }
 
     /// Rolls back to a named savepoint (`ROLLBACK TO SAVEPOINT <ident>`).
@@ -167,7 +199,10 @@ impl Tx {
         let ident = validate_savepoint_name(name)?;
         self.inner
             .session
-            .exec(&format!("ROLLBACK TO SAVEPOINT {ident}"))
+            .exec_control(
+                &format!("ROLLBACK TO SAVEPOINT {ident}"),
+                &self.inner.headers,
+            )
             .await
     }
 
@@ -177,7 +212,7 @@ impl Tx {
         let ident = validate_savepoint_name(name)?;
         self.inner
             .session
-            .exec(&format!("RELEASE SAVEPOINT {ident}"))
+            .exec_control(&format!("RELEASE SAVEPOINT {ident}"), &self.inner.headers)
             .await
     }
 
@@ -187,7 +222,11 @@ impl Tx {
     /// session (`!owns_session`), so a subsequent `rollback()` still cleanly rolls back a failed commit.
     pub async fn commit(&self) -> Result<()> {
         self.ensure_open()?;
-        let commit_res = self.inner.session.exec("COMMIT").await;
+        let commit_res = self
+            .inner
+            .session
+            .exec_control("COMMIT", &self.inner.headers)
+            .await;
         match commit_res {
             Ok(()) => {
                 self.inner.done.store(true, Ordering::Release);
@@ -214,7 +253,12 @@ impl Tx {
             return Ok(());
         }
         let mut rb_err = None;
-        if let Err(err) = self.inner.session.exec("ROLLBACK").await {
+        if let Err(err) = self
+            .inner
+            .session
+            .exec_control("ROLLBACK", &self.inner.headers)
+            .await
+        {
             // Ignore INVALID_TRANSACTION_STATE (1014) if server already aborted the tx.
             if !err.is_code(ErrorCode::INVALID_TRANSACTION_STATE) {
                 rb_err = Some(err);

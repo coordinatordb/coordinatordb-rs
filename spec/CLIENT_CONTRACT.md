@@ -54,6 +54,20 @@ CoordinatorDB rejects unknown or repeated query parameters with `400 INVALID_ARG
 - **CORS (Browser clients)**: CoordinatorDB emits `Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Allow-Headers: Authorization, Content-Type`, and `Access-Control-Expose-Headers: X-CoordinatorDB-In-Transaction` **ONLY on `/`**, NOT on `/ping` or `/play*`. Browser transports SHOULD use `GET {baseURL}/` for `ping()`.
 - **Extensible Transport**: expose a pluggable low-level `Transport` interface AND a constructor/wrapper for the built-in HTTP transport so callers can add OpenTelemetry tracing, metrics, logging, retries, or mocks without reimplementing HTTP.
 
+### 1.4 Health Check (`PingResult`)
+
+CoordinatorDB returns `HTTP 200 OK` with body `"Ok.\n"` on `GET {pathPrefix}/ping` (unauthenticated) and `GET {pathPrefix}/` (authenticated / browser CORS).
+
+- On success, client `ping` / `Ping` MUST read and trim the `200 OK` response body (defaulting to `"Ok."` if the body is empty), measure the round-trip latency of the successful attempt, and record the responding endpoint base URL (for example `"http://127.0.0.1:24702"` or `"https://node2:443/prefix"`).
+- Client `ping` / `Ping` returns a structured `PingResult` with:
+  - `ok` (`OK`): boolean (`true` on success)
+  - `message` (`Message`): trimmed response text (e.g. `"Ok."`)
+  - `latency` / `latencyMs` (`Latency`): elapsed round-trip time of the successful attempt
+  - `endpoint` (`Endpoint`): responding endpoint base URL (identifies the surviving node after multi-endpoint cluster failover)
+- Standard database driver interfaces MUST keep their standard signatures for 100% backwards compatibility:
+  - Go `database/sql/driver.Pinger`: `Ping(ctx context.Context) error` (discards `PingResult`, returns `err`).
+  - JDBC `java.sql.Connection`: `isValid(int timeout)` returns `boolean` (`true` on success, `false` on failure without throwing `SQLException` when the server is unreachable).
+
 ---
 
 ## 2. Canonical DSN & Options Specification
@@ -186,13 +200,13 @@ Because CoordinatorDB's lexer interprets backslash escapes inside `"..."` and ``
 | `Int128` / `UInt128` / `Int256` / `UInt256` | `to_int128('...')` / `to_uint128('...')` / `to_int256('...')` / `to_uint256('...')` |
 | `Float32` / `Float64` finite | decimal float |
 | `NaN` / `+Inf` / `-Inf` | `CAST('nan' AS Float32\|Float64)` / `CAST('inf' AS ...)` / `CAST('-inf' AS ...)` |
-| `Decimal` (≤15 significant digits) | plain fixed-point decimal (`19.99`, never scientific notation or fractions) |
-| `Decimal` (>15 significant digits) | `CAST('<val>' AS Decimal(<prec>, <scale>))` (prevents Float64 rounding!) |
+| `Decimal` (integer, ≤15 significant digits) | plain fixed-point integer (`42`, never scientific notation or fractions) |
+| `Decimal` (fractional or >15 significant digits) | `CAST('<val>' AS Decimal(<prec>, <scale>))` (prevents Float64 truncation like `19.99` → `19.98`) |
 | `String` | `'...'` escaping `\0`, `\b`, `\f`, `\n`, `\r`, `\t`, `\\`, `\'` |
 | Binary `[]byte` | `hex_decode('<lowercase-hex>')` |
-| `Date` | `to_date('YYYY-MM-DD')` |
+| `Date` / `Date32` | `to_date('YYYY-MM-DD')` (`1970-01-01`..`2149-06-06`), `to_date32('YYYY-MM-DD')` outside `Date` range |
 | `Time` / `Time64` | `CAST('HH:MM:SS' AS Time)` / `CAST('HH:MM:SS.ffffff' AS Time64(6))` |
-| `DateTime` / `DateTime64` (UTC) | `CAST('YYYY-MM-DD HH:MM:SS' AS DateTime('UTC'))` / `CAST('...ffffff' AS DateTime64(6\|9, 'UTC'))` |
+| `DateTime` / `DateTime64` (UTC) | `CAST('YYYY-MM-DD HH:MM:SS' AS DateTime('UTC'))` (or `DateTime64(0, 'UTC')` outside `1970-01-01`..`2106-02-07 06:28:15`) / `CAST('...ffffff' AS DateTime64(6\|9, 'UTC'))` |
 | `UUID` | `to_uuid('xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx')` |
 | `Array(T)` | `[elem1, elem2, ...]` |
 | `Map(K, V)` | `map()` (empty) or `map(k1, v1, k2, v2)` |
@@ -218,12 +232,12 @@ CoordinatorDB::Exception [code=<int> name=<UPPER_SNAKE>]: <message>
 
 | Server Error Code(s) | HTTP Status | Notes |
 | --- | --- | --- |
-| `AuthenticationRequired` (`1097`), `AuthenticationFailed` (`1098`) | `401` | Includes `WWW-Authenticate: Basic realm="CoordinatorDB"` |
-| `ReadOnly` (`1017`), `AccessDenied` (`1018`) | `403` | — |
+| `AuthenticationRequired` (`5007`), `AuthenticationFailed` (`5008`) | `401` | Includes `WWW-Authenticate: Basic realm="CoordinatorDB"` |
+| `ReadOnly` (`1017`), `AccessDenied` (`1106`) | `403` | — |
 | `TransactionConflict` (`1110`) | `409` | Retry entire transaction from `BEGIN` |
 | `TooManyQueries` (`6003`), `TooManyConnections` (`6004`) | `503` | Retryable for safe reads/ping |
 | `TimeoutExceeded` (`6005`) | `504` | Retryable for safe reads/ping |
-| `IoError` (`3001`), `InternalError` (`5001`) | `500` | — |
+| `IoError` (`3000`), `InternalError` (`5004`) | `500` | — |
 | All other engine codes (incl. `5009`/`5010`/`5011`/`1091`/`1108`) | `400` | Match by numeric `code`, NOT HTTP status! |
 
 - Clients MUST parse `code`, `name`, `message`, preserve `raw` body and `http_status`, and expose `in_transaction` (from `X-CoordinatorDB-In-Transaction`, if present).
