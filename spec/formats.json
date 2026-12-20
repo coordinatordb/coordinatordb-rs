@@ -1,0 +1,227 @@
+{
+  "schema_version": 1,
+  "spec_version": "1.0.0",
+  "source": "database/crates/coordinator-fileformat/src/format.rs",
+  "formats": [
+    {
+      "name": "arrow_file",
+      "is_input": true,
+      "is_output": true,
+      "content_type": "application/vnd.apache.arrow.file",
+      "header_mode": "none",
+      "has_header": false,
+      "supports_random_access": true,
+      "has_external_schema": false
+    },
+    {
+      "name": "arrow_stream",
+      "is_input": true,
+      "is_output": true,
+      "content_type": "application/vnd.apache.arrow.stream",
+      "header_mode": "none",
+      "has_header": false,
+      "supports_random_access": false,
+      "has_external_schema": false
+    },
+    {
+      "name": "binary_column_blocks",
+      "is_input": true,
+      "is_output": true,
+      "content_type": "application/octet-stream",
+      "header_mode": "none",
+      "has_header": false,
+      "supports_random_access": false,
+      "has_external_schema": false
+    },
+    {
+      "name": "binary_rows",
+      "is_input": true,
+      "is_output": false,
+      "content_type": "",
+      "header_mode": "none",
+      "has_header": false,
+      "supports_random_access": false,
+      "has_external_schema": false
+    },
+    {
+      "name": "binary_rows_with_column_names",
+      "is_input": true,
+      "is_output": true,
+      "content_type": "application/octet-stream",
+      "header_mode": "names",
+      "has_header": true,
+      "supports_random_access": false,
+      "has_external_schema": false
+    },
+    {
+      "name": "binary_rows_with_column_names_and_types",
+      "is_input": true,
+      "is_output": true,
+      "content_type": "application/octet-stream",
+      "header_mode": "names_and_types",
+      "has_header": true,
+      "supports_random_access": false,
+      "has_external_schema": false
+    },
+    {
+      "name": "csv",
+      "is_input": true,
+      "is_output": true,
+      "content_type": "text/csv; charset=UTF-8; header=absent",
+      "header_mode": "none",
+      "has_header": false,
+      "supports_random_access": false,
+      "has_external_schema": false
+    },
+    {
+      "name": "csv_with_column_names",
+      "is_input": true,
+      "is_output": true,
+      "content_type": "text/csv; charset=UTF-8; header=present",
+      "header_mode": "names",
+      "has_header": true,
+      "supports_random_access": false,
+      "has_external_schema": false
+    },
+    {
+      "name": "csv_with_column_names_and_types",
+      "is_input": true,
+      "is_output": true,
+      "content_type": "text/csv; charset=UTF-8; header=present",
+      "header_mode": "names_and_types",
+      "has_header": true,
+      "supports_random_access": false,
+      "has_external_schema": false
+    },
+    {
+      "name": "json_lines",
+      "is_input": true,
+      "is_output": true,
+      "content_type": "application/x-ndjson; charset=UTF-8",
+      "header_mode": "none",
+      "has_header": false,
+      "supports_random_access": false,
+      "has_external_schema": false
+    },
+    {
+      "name": "message_pack",
+      "is_input": true,
+      "is_output": true,
+      "content_type": "application/octet-stream",
+      "header_mode": "none",
+      "has_header": false,
+      "supports_random_access": false,
+      "has_external_schema": false
+    },
+    {
+      "name": "numpy",
+      "is_input": true,
+      "is_output": true,
+      "content_type": "application/octet-stream",
+      "header_mode": "none",
+      "has_header": false,
+      "supports_random_access": false,
+      "has_external_schema": false
+    },
+    {
+      "name": "one_field_per_line",
+      "is_input": false,
+      "is_output": true,
+      "content_type": "text/plain; charset=UTF-8",
+      "header_mode": "none",
+      "has_header": false,
+      "supports_random_access": false,
+      "has_external_schema": false
+    },
+    {
+      "name": "parquet",
+      "is_input": true,
+      "is_output": true,
+      "content_type": "application/vnd.apache.parquet",
+      "header_mode": "none",
+      "has_header": false,
+      "supports_random_access": true,
+      "has_external_schema": false
+    },
+    {
+      "name": "protobuf",
+      "is_input": true,
+      "is_output": true,
+      "content_type": "application/octet-stream",
+      "header_mode": "none",
+      "has_header": false,
+      "supports_random_access": false,
+      "has_external_schema": true
+    },
+    {
+      "name": "regexp",
+      "is_input": true,
+      "is_output": false,
+      "content_type": "",
+      "header_mode": "none",
+      "has_header": false,
+      "supports_random_access": false,
+      "has_external_schema": false
+    },
+    {
+      "name": "sql_values",
+      "is_input": true,
+      "is_output": false,
+      "content_type": "",
+      "header_mode": "none",
+      "has_header": false,
+      "supports_random_access": false,
+      "has_external_schema": false
+    },
+    {
+      "name": "table",
+      "is_input": false,
+      "is_output": true,
+      "content_type": "text/plain; charset=UTF-8",
+      "header_mode": "none",
+      "has_header": false,
+      "supports_random_access": false,
+      "has_external_schema": false
+    },
+    {
+      "name": "tsv",
+      "is_input": true,
+      "is_output": true,
+      "content_type": "text/tab-separated-values; charset=UTF-8",
+      "header_mode": "none",
+      "has_header": false,
+      "supports_random_access": false,
+      "has_external_schema": false
+    },
+    {
+      "name": "tsv_with_column_names",
+      "is_input": true,
+      "is_output": true,
+      "content_type": "text/tab-separated-values; charset=UTF-8; header=present",
+      "header_mode": "names",
+      "has_header": true,
+      "supports_random_access": false,
+      "has_external_schema": false
+    },
+    {
+      "name": "tsv_with_column_names_and_types",
+      "is_input": true,
+      "is_output": true,
+      "content_type": "text/tab-separated-values; charset=UTF-8; header=present",
+      "header_mode": "names_and_types",
+      "has_header": true,
+      "supports_random_access": false,
+      "has_external_schema": false
+    },
+    {
+      "name": "xlsx",
+      "is_input": true,
+      "is_output": true,
+      "content_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      "header_mode": "none",
+      "has_header": false,
+      "supports_random_access": true,
+      "has_external_schema": false
+    }
+  ]
+}

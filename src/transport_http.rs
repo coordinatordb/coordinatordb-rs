@@ -1,0 +1,890 @@
+//! Production HTTP/1.1 + Rustls transport built on `hyper` 1.x with keep-alive pooling,
+//! zero automatic redirects, explicit TLS 1.2+, custom CA & mTLS, pre-connect vs post-connect
+//! cluster failover, and TTL-bounded sticky session pinning.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::BufReader;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use bytes::Bytes;
+use futures_core::Stream;
+use http::header::{HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
+use http::{Method, Request, StatusCode};
+use http_body::{Body, Frame};
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::Incoming;
+use hyper_rustls::HttpsConnector;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::Client as HyperClient;
+use hyper_util::rt::TokioExecutor;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+
+use crate::error::{parse_server_error, Error, Result};
+use crate::options::{merge_headers_case_insensitive, Endpoint, Options, TlsConfig};
+use crate::transport::{
+    BoxFuture, InsertRequest, SessionParams, Transport, TransportRequest, TransportResponse,
+};
+use crate::tsv::ByteStream;
+
+const MAX_SESSION_PINS: usize = 4096;
+const DEFAULT_PIN_TTL: Duration = Duration::from_secs(600);
+const MAX_ERROR_BODY_BYTES: usize = 1024 * 1024; // 1 MiB cap for error bodies
+
+type BoxBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
+
+/// TTL-bounded sticky session-to-endpoint pin store (prevents unbounded memory growth).
+#[derive(Debug)]
+struct SessionPinStore {
+    entries: Mutex<BTreeMap<String, (usize, Instant)>>,
+    ttl: Duration,
+    max_entries: usize,
+}
+
+impl SessionPinStore {
+    fn new(session_timeout_secs: u64) -> Self {
+        let ttl = Duration::from_secs(session_timeout_secs.saturating_mul(2).max(60))
+            .max(DEFAULT_PIN_TTL);
+        Self {
+            entries: Mutex::new(BTreeMap::new()),
+            ttl,
+            max_entries: MAX_SESSION_PINS,
+        }
+    }
+
+    fn get_and_touch(&self, session_id: &str) -> Option<usize> {
+        let mut map = self.entries.lock().unwrap();
+        let now = Instant::now();
+        if let Some((idx, exp)) = map.get_mut(session_id) {
+            if *exp > now {
+                *exp = now + self.ttl;
+                return Some(*idx);
+            }
+            map.remove(session_id);
+        }
+        None
+    }
+
+    fn pin(&self, session_id: &str, endpoint_idx: usize) {
+        let mut map = self.entries.lock().unwrap();
+        let now = Instant::now();
+        if map.len() >= self.max_entries {
+            map.retain(|_, (_, exp)| *exp > now);
+            if map.len() >= self.max_entries {
+                // Evict oldest expiring entry.
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, (_, exp))| *exp)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_key);
+                }
+            }
+        }
+        map.insert(session_id.to_string(), (endpoint_idx, now + self.ttl));
+    }
+
+    fn forget(&self, session_id: &str) {
+        let mut map = self.entries.lock().unwrap();
+        map.remove(session_id);
+    }
+
+    fn clear(&self) {
+        let mut map = self.entries.lock().unwrap();
+        map.clear();
+    }
+}
+
+/// Built-in HTTP/1.1 + Rustls transport implementing [`Transport`].
+pub struct HttpTransport {
+    client: HyperClient<HttpsConnector<HttpConnector>, BoxBody>,
+    endpoints: Vec<Endpoint>,
+    active_endpoint: AtomicUsize,
+    pins: SessionPinStore,
+    user_agent: String,
+    basic_auth: Option<String>,
+    static_headers: BTreeMap<String, String>,
+    default_query_timeout: Option<Duration>,
+    ping_timeout: Duration,
+}
+
+impl std::fmt::Debug for HttpTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpTransport")
+            .field("endpoints", &self.endpoints)
+            .field(
+                "active_endpoint",
+                &self.active_endpoint.load(Ordering::Relaxed),
+            )
+            .field("user_agent", &self.user_agent)
+            .field("has_auth", &self.basic_auth.is_some())
+            .finish()
+    }
+}
+
+impl HttpTransport {
+    /// Builds a new [`HttpTransport`] from validated [`Options`].
+    pub fn new(opts: &Options) -> Result<Self> {
+        let endpoints = opts.resolve_endpoints()?;
+        let tls_config = build_rustls_config(&opts.tls)?;
+
+        let mut http_connector = HttpConnector::new();
+        http_connector.enforce_http(false);
+        http_connector.set_nodelay(true);
+        if !opts.connect_timeout.is_zero() {
+            http_connector.set_connect_timeout(Some(opts.connect_timeout));
+        }
+
+        let https_connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config(tls_config)
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(http_connector);
+
+        let client = HyperClient::builder(TokioExecutor::new())
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(32)
+            .http1_title_case_headers(false)
+            .build(https_connector);
+
+        let basic_auth = if opts.auth.is_configured() {
+            let raw = format!("{}:{}", opts.auth.username, opts.auth.password);
+            let encoded = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
+            Some(format!("Basic {encoded}"))
+        } else {
+            None
+        };
+
+        Ok(Self {
+            client,
+            endpoints,
+            active_endpoint: AtomicUsize::new(0),
+            pins: SessionPinStore::new(opts.session_timeout_secs),
+            user_agent: opts.effective_user_agent().to_string(),
+            basic_auth,
+            static_headers: opts.headers.clone(),
+            default_query_timeout: opts.query_timeout.filter(|d| !d.is_zero()),
+            ping_timeout: opts.effective_ping_timeout(),
+        })
+    }
+
+    /// Returns the resolved endpoints configured on this transport.
+    pub fn endpoints(&self) -> &[Endpoint] {
+        &self.endpoints
+    }
+
+    fn endpoint_order(&self, session: Option<&SessionParams>) -> Vec<usize> {
+        let count = self.endpoints.len();
+        if let Some(sess) = session {
+            if let Some(pinned) = self.pins.get_and_touch(&sess.session_id) {
+                if pinned < count {
+                    return vec![pinned];
+                }
+            }
+            // If session_check=1 and we have no pin, try active endpoint only (session belongs to one node).
+            if sess.check {
+                return vec![self.active_endpoint.load(Ordering::Relaxed) % count];
+            }
+        }
+        let start = self.active_endpoint.load(Ordering::Relaxed) % count;
+        (0..count).map(|offset| (start + offset) % count).collect()
+    }
+
+    fn build_request(
+        &self,
+        method: Method,
+        uri: &str,
+        extra_headers: &BTreeMap<String, String>,
+        content_type: Option<&str>,
+        include_auth: bool,
+        body: BoxBody,
+    ) -> Result<Request<BoxBody>> {
+        let mut builder = Request::builder().method(method).uri(uri);
+
+        // Merge headers case-insensitively: defaults < static < per-request/session.
+        let mut base = BTreeMap::new();
+        base.insert(USER_AGENT.as_str().to_string(), self.user_agent.clone());
+        if let Some(ct) = content_type {
+            base.insert(CONTENT_TYPE.as_str().to_string(), ct.to_string());
+        }
+        if include_auth {
+            if let Some(auth) = &self.basic_auth {
+                base.insert(AUTHORIZATION.as_str().to_string(), auth.clone());
+            }
+        }
+
+        let merged = merge_headers_case_insensitive([&base, &self.static_headers, extra_headers]);
+        for (k, v) in merged {
+            // Never attach Authorization on unauthenticated /ping unless explicitly requested.
+            if !include_auth && k.eq_ignore_ascii_case(AUTHORIZATION.as_str()) {
+                continue;
+            }
+            let name = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
+                Error::InvalidConfig(format!("invalid HTTP header name {k:?}: {e}"))
+            })?;
+            let value = HeaderValue::from_str(&v).map_err(|e| {
+                Error::InvalidConfig(format!("invalid HTTP header value for {k:?}: {e}"))
+            })?;
+            builder = builder.header(name, value);
+        }
+
+        builder
+            .body(body)
+            .map_err(|e| Error::Protocol(format!("failed building HTTP request: {e}")))
+    }
+
+    async fn send_with_deadline(
+        &self,
+        req: Request<BoxBody>,
+        deadline: Option<Instant>,
+    ) -> Result<http::Response<Incoming>> {
+        let fut = self.client.request(req);
+        let res = run_with_deadline(deadline, fut).await?;
+        res.map_err(|err| {
+            let pre_connect = err.is_connect();
+            Error::Connection {
+                message: err.to_string(),
+                pre_connect,
+                source: Some(Box::new(err)),
+            }
+        })
+    }
+
+    async fn ping_single(&self, idx: usize, timeout: Option<Duration>) -> Result<()> {
+        let ep = &self.endpoints[idx];
+        let use_auth_liveness = self.basic_auth.is_some();
+        let uri = if use_auth_liveness {
+            format!("{}/", ep.base_url())
+        } else {
+            format!("{}/ping", ep.base_url())
+        };
+        let req = self.build_request(
+            Method::GET,
+            &uri,
+            &BTreeMap::new(),
+            None,
+            use_auth_liveness,
+            empty_body(),
+        )?;
+        let deadline = make_deadline(timeout.or(Some(self.ping_timeout)));
+        let resp = self.send_with_deadline(req, deadline).await?;
+        let status = resp.status();
+        check_not_redirect(status)?;
+        if status.is_success() {
+            let _ = read_limited_body_with_deadline(resp.into_body(), 4096, deadline).await?;
+            return Ok(());
+        }
+        let in_tx = parse_in_transaction_header(resp.headers());
+        let body =
+            read_limited_body_with_deadline(resp.into_body(), MAX_ERROR_BODY_BYTES, deadline)
+                .await?;
+        let body_str = String::from_utf8_lossy(&body);
+        Err(Error::Server(parse_server_error(
+            status.as_u16(),
+            &body_str,
+            in_tx,
+        )))
+    }
+
+    async fn execute_single(
+        &self,
+        idx: usize,
+        req: &TransportRequest,
+    ) -> Result<TransportResponse> {
+        let ep = &self.endpoints[idx];
+        let mut query_pairs: Vec<(String, String)> = Vec::new();
+
+        // Contract §1.2 & §3: omit `database` when `session_check=1` so `USE <db>` persists.
+        let omit_db = req.session.as_ref().is_some_and(|s| s.check);
+        if !omit_db && !req.database.is_empty() {
+            query_pairs.push(("database".to_string(), req.database.clone()));
+        }
+        if let Some(sess) = &req.session {
+            query_pairs.push(("session_id".to_string(), sess.session_id.clone()));
+            query_pairs.push(("session_timeout".to_string(), sess.timeout_secs.to_string()));
+            if sess.check {
+                query_pairs.push(("session_check".to_string(), "1".to_string()));
+            }
+        }
+        for (k, v) in &req.params {
+            if k.is_empty() {
+                return Err(Error::InvalidConfig(
+                    "HTTP query parameter name cannot be empty".to_string(),
+                ));
+            }
+            query_pairs.push((format!("param_{k}"), v.clone()));
+        }
+
+        let (method, body, content_type) = if req.read_only {
+            query_pairs.push(("query".to_string(), req.sql.clone()));
+            (Method::GET, empty_body(), None)
+        } else {
+            (
+                Method::POST,
+                full_body(Bytes::from(req.sql.clone().into_bytes())),
+                Some("text/plain; charset=utf-8"),
+            )
+        };
+
+        let uri = build_uri(ep, &query_pairs);
+        let http_req = self.build_request(method, &uri, &req.headers, content_type, true, body)?;
+        let deadline = make_deadline(req.timeout.or(self.default_query_timeout));
+        let resp = self.send_with_deadline(http_req, deadline).await?;
+
+        let status = resp.status();
+        check_not_redirect(status)?;
+        let in_transaction = parse_in_transaction_header(resp.headers());
+        let content_type_hdr = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+
+        // Pin stateful session ONLY after receiving a server response (Contract §2.0 / H-7).
+        if let Some(sess) = &req.session {
+            if status.is_success() || in_transaction.is_some() {
+                self.pins.pin(&sess.session_id, idx);
+            }
+        }
+
+        if !status.is_success() {
+            let err_bytes =
+                read_limited_body_with_deadline(resp.into_body(), MAX_ERROR_BODY_BYTES, deadline)
+                    .await?;
+            let err_text = String::from_utf8_lossy(&err_bytes);
+            return Err(Error::Server(parse_server_error(
+                status.as_u16(),
+                &err_text,
+                in_transaction,
+            )));
+        }
+
+        Ok(TransportResponse {
+            status: status.as_u16(),
+            content_type: content_type_hdr,
+            in_transaction,
+            body: incoming_to_byte_stream(resp.into_body(), deadline),
+        })
+    }
+}
+
+impl Transport for HttpTransport {
+    fn ping(&self, timeout: Option<Duration>) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let order = self.endpoint_order(None);
+            let mut last_err = None;
+            for idx in order {
+                match self.ping_single(idx, timeout).await {
+                    Ok(()) => {
+                        self.active_endpoint.store(idx, Ordering::Relaxed);
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        let failover = should_failover_error(&err, true);
+                        last_err = Some(err);
+                        if !failover {
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| Error::Connection {
+                message: "no endpoints configured".to_string(),
+                pre_connect: true,
+                source: None,
+            }))
+        })
+    }
+
+    fn execute(&self, req: TransportRequest) -> BoxFuture<'_, Result<TransportResponse>> {
+        Box::pin(async move {
+            let order = self.endpoint_order(req.session.as_ref());
+            let mut last_err = None;
+            for idx in order {
+                match self.execute_single(idx, &req).await {
+                    Ok(resp) => {
+                        self.active_endpoint.store(idx, Ordering::Relaxed);
+                        return Ok(resp);
+                    }
+                    Err(err) => {
+                        let can_failover = req.session.as_ref().map_or(true, |s| !s.check)
+                            && should_failover_error(&err, req.read_only);
+                        last_err = Some(err);
+                        if !can_failover {
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| Error::Connection {
+                message: "no endpoints configured".to_string(),
+                pre_connect: true,
+                source: None,
+            }))
+        })
+    }
+
+    fn insert(&self, req: InsertRequest) -> BoxFuture<'_, Result<Option<bool>>> {
+        Box::pin(async move {
+            let order = self.endpoint_order(req.session.as_ref());
+            let idx = order.first().copied().ok_or_else(|| Error::Connection {
+                message: "no endpoints configured".to_string(),
+                pre_connect: true,
+                source: None,
+            })?;
+            let ep = &self.endpoints[idx];
+
+            let mut query_pairs: Vec<(String, String)> = Vec::new();
+            let omit_db = req.session.as_ref().is_some_and(|s| s.check);
+            if !omit_db && !req.database.is_empty() {
+                query_pairs.push(("database".to_string(), req.database.clone()));
+            }
+            if let Some(sess) = &req.session {
+                query_pairs.push(("session_id".to_string(), sess.session_id.clone()));
+                query_pairs.push(("session_timeout".to_string(), sess.timeout_secs.to_string()));
+                if sess.check {
+                    query_pairs.push(("session_check".to_string(), "1".to_string()));
+                }
+            }
+            for (k, v) in &req.params {
+                if k.is_empty() {
+                    return Err(Error::InvalidConfig(
+                        "HTTP query parameter name cannot be empty".to_string(),
+                    ));
+                }
+                query_pairs.push((format!("param_{k}"), v.clone()));
+            }
+            query_pairs.push(("query".to_string(), req.query));
+
+            let uri = build_uri(ep, &query_pairs);
+            let body = stream_to_box_body(req.body);
+            let http_req = self.build_request(
+                Method::POST,
+                &uri,
+                &req.headers,
+                Some("application/octet-stream"),
+                true,
+                body,
+            )?;
+            let deadline = make_deadline(req.timeout.or(self.default_query_timeout));
+            let resp = self.send_with_deadline(http_req, deadline).await?;
+
+            let status = resp.status();
+            check_not_redirect(status)?;
+            let in_transaction = parse_in_transaction_header(resp.headers());
+
+            // Post-response session pinning (never pin before server responds).
+            if let Some(sess) = &req.session {
+                if status.is_success() || in_transaction.is_some() {
+                    self.pins.pin(&sess.session_id, idx);
+                }
+            }
+
+            if !status.is_success() {
+                let err_bytes = read_limited_body_with_deadline(
+                    resp.into_body(),
+                    MAX_ERROR_BODY_BYTES,
+                    deadline,
+                )
+                .await?;
+                let err_text = String::from_utf8_lossy(&err_bytes);
+                return Err(Error::Server(parse_server_error(
+                    status.as_u16(),
+                    &err_text,
+                    in_transaction,
+                )));
+            }
+
+            // Drain response body and propagate any mid-stream error.
+            let _ =
+                read_limited_body_with_deadline(resp.into_body(), MAX_ERROR_BODY_BYTES, deadline)
+                    .await?;
+            self.active_endpoint.store(idx, Ordering::Relaxed);
+            Ok(in_transaction)
+        })
+    }
+
+    fn close_session(
+        &self,
+        session_id: String,
+        headers: BTreeMap<String, String>,
+        timeout: Option<Duration>,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let idx = self.pins.get_and_touch(&session_id).unwrap_or_else(|| {
+                self.active_endpoint.load(Ordering::Relaxed) % self.endpoints.len()
+            });
+            self.pins.forget(&session_id);
+
+            let ep = &self.endpoints[idx];
+            let query_pairs = vec![
+                ("session_id".to_string(), session_id),
+                ("session_close".to_string(), "1".to_string()),
+            ];
+            let uri = build_uri(ep, &query_pairs);
+            let http_req =
+                self.build_request(Method::POST, &uri, &headers, None, true, empty_body())?;
+            let deadline = make_deadline(timeout.or(Some(self.ping_timeout)));
+            let resp = self.send_with_deadline(http_req, deadline).await?;
+            let status = resp.status();
+            check_not_redirect(status)?;
+            let body =
+                read_limited_body_with_deadline(resp.into_body(), MAX_ERROR_BODY_BYTES, deadline)
+                    .await?;
+            if status.is_success() {
+                return Ok(());
+            }
+            let body_str = String::from_utf8_lossy(&body);
+            Err(Error::Server(parse_server_error(
+                status.as_u16(),
+                &body_str,
+                None,
+            )))
+        })
+    }
+
+    fn close(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            self.pins.clear();
+            Ok(())
+        })
+    }
+}
+
+fn should_failover_error(err: &Error, is_read_only: bool) -> bool {
+    match err {
+        // Pre-connect dial/DNS failure is ALWAYS safe to fail over.
+        Error::Connection {
+            pre_connect: true, ..
+        } => true,
+        // Post-connect I/O failure or timeout is ONLY safe to fail over on read-only operations.
+        Error::Connection {
+            pre_connect: false, ..
+        }
+        | Error::Timeout(_) => is_read_only,
+        Error::Server(s) => {
+            if s.is_cluster_failover() {
+                return true;
+            }
+            is_read_only && matches!(s.http_status, 502 | 503)
+        }
+        _ => false,
+    }
+}
+
+fn check_not_redirect(status: StatusCode) -> Result<()> {
+    if status.is_redirection() {
+        return Err(Error::Protocol(format!(
+            "unexpected HTTP redirect {} (automatic redirects are disabled by CoordinatorDB Client Contract)",
+            status.as_u16()
+        )));
+    }
+    Ok(())
+}
+
+fn parse_in_transaction_header(headers: &http::HeaderMap) -> Option<bool> {
+    let val = headers
+        .get("x-coordinatordb-in-transaction")?
+        .to_str()
+        .ok()?
+        .trim();
+    match val {
+        "1" | "true" | "TRUE" => Some(true),
+        "0" | "false" | "FALSE" => Some(false),
+        _ => None,
+    }
+}
+
+fn build_uri(ep: &Endpoint, query_pairs: &[(String, String)]) -> String {
+    let mut uri = format!("{}/", ep.base_url());
+    if !query_pairs.is_empty() {
+        uri.push('?');
+        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in query_pairs {
+            ser.append_pair(k, v);
+        }
+        uri.push_str(&ser.finish());
+    }
+    uri
+}
+
+fn empty_body() -> BoxBody {
+    Full::new(Bytes::new())
+        .map_err(|never| match never {})
+        .boxed_unsync()
+}
+
+fn full_body(bytes: Bytes) -> BoxBody {
+    Full::new(bytes)
+        .map_err(|never| match never {})
+        .boxed_unsync()
+}
+
+fn stream_to_box_body(stream: ByteStream) -> BoxBody {
+    struct MapFrameStream(ByteStream);
+    impl Stream for MapFrameStream {
+        type Item = std::result::Result<Frame<Bytes>, std::io::Error>;
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            match self.0.as_mut().poll_next(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Ready(Some(Ok(b))) => Poll::Ready(Some(Ok(Frame::data(b)))),
+                Poll::Ready(Some(Err(e))) => {
+                    Poll::Ready(Some(Err(std::io::Error::other(e.to_string()))))
+                }
+            }
+        }
+    }
+    StreamBody::new(MapFrameStream(stream)).boxed_unsync()
+}
+
+fn incoming_to_byte_stream(incoming: Incoming, deadline: Option<Instant>) -> ByteStream {
+    struct IncomingStream {
+        incoming: Incoming,
+        sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    }
+    impl Stream for IncomingStream {
+        type Item = Result<Bytes>;
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            if let Some(sleep) = self.sleep.as_mut() {
+                if std::future::Future::poll(sleep.as_mut(), cx).is_ready() {
+                    return Poll::Ready(Some(Err(Error::Timeout(
+                        "response stream exceeded query timeout".to_string(),
+                    ))));
+                }
+            }
+            loop {
+                match Pin::new(&mut self.incoming).poll_frame(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(None) => return Poll::Ready(None),
+                    Poll::Ready(Some(Ok(frame))) => {
+                        if let Ok(data) = frame.into_data() {
+                            if !data.is_empty() {
+                                return Poll::Ready(Some(Ok(data)));
+                            }
+                        }
+                    }
+                    Poll::Ready(Some(Err(err))) => {
+                        return Poll::Ready(Some(Err(Error::Connection {
+                            message: format!("mid-stream HTTP read error: {err}"),
+                            pre_connect: false,
+                            source: Some(Box::new(err)),
+                        })));
+                    }
+                }
+            }
+        }
+    }
+    let sleep =
+        deadline.map(|dl| Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(dl))));
+    Box::pin(IncomingStream { incoming, sleep })
+}
+
+fn make_deadline(timeout: Option<Duration>) -> Option<Instant> {
+    timeout.filter(|d| !d.is_zero()).map(|d| Instant::now() + d)
+}
+
+async fn run_with_deadline<F, T>(deadline: Option<Instant>, fut: F) -> Result<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    let Some(dl) = deadline else {
+        return Ok(fut.await);
+    };
+    let Some(remaining) = dl.checked_duration_since(Instant::now()) else {
+        return Err(Error::Timeout("request deadline exceeded".to_string()));
+    };
+    tokio::time::timeout(remaining, fut)
+        .await
+        .map_err(|_| Error::Timeout("request deadline exceeded".to_string()))
+}
+
+async fn read_limited_body_with_deadline(
+    incoming: Incoming,
+    limit: usize,
+    deadline: Option<Instant>,
+) -> Result<Vec<u8>> {
+    run_with_deadline(deadline, read_limited_body(incoming, limit)).await?
+}
+
+async fn read_limited_body(mut incoming: Incoming, limit: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Some(frame_res) = incoming.frame().await {
+        let frame = frame_res.map_err(|err| Error::Connection {
+            message: format!("HTTP body read error: {err}"),
+            pre_connect: false,
+            source: Some(Box::new(err)),
+        })?;
+        if let Ok(data) = frame.into_data() {
+            if out.len() < limit {
+                let take = (limit - out.len()).min(data.len());
+                out.extend_from_slice(&data[..take]);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn build_rustls_config(tls: &TlsConfig) -> Result<ClientConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    // Contract §1.3: explicitly enforce minimum TLS 1.2 (TLS 1.2 + TLS 1.3 only).
+    let versions = &[&rustls::version::TLS13, &rustls::version::TLS12];
+
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(versions)
+        .map_err(|e| Error::InvalidConfig(format!("failed configuring TLS 1.2+: {e}")))?;
+
+    let mut roots = RootCertStore::empty();
+    if let Some(ca_bytes) =
+        load_optional_pem(tls.ca_pem.as_deref(), tls.ca_path.as_deref(), "ssl_ca")?
+    {
+        let mut reader = BufReader::new(ca_bytes.as_slice());
+        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| Error::InvalidConfig(format!("invalid PEM CA certificate: {e}")))?;
+        if certs.is_empty() {
+            return Err(Error::InvalidConfig(
+                "ssl_ca contained no valid PEM certificates".to_string(),
+            ));
+        }
+        let (added, _) = roots.add_parsable_certificates(certs);
+        if added == 0 {
+            return Err(Error::InvalidConfig(
+                "ssl_ca contained no usable CA certificates".to_string(),
+            ));
+        }
+    } else if tls.verify {
+        let native = rustls_native_certs::load_native_certs();
+        for cert in native.certs {
+            let _ = roots.add(cert);
+        }
+    }
+
+    let client_auth_pair = match (
+        load_optional_pem(
+            tls.cert_pem.as_deref(),
+            tls.cert_path.as_deref(),
+            "ssl_cert",
+        )?,
+        load_optional_pem(tls.key_pem.as_deref(), tls.key_path.as_deref(), "ssl_key")?,
+    ) {
+        (Some(cert_bytes), Some(key_bytes)) => {
+            let mut cert_reader = BufReader::new(cert_bytes.as_slice());
+            let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| Error::InvalidConfig(format!("invalid ssl_cert PEM: {e}")))?;
+            if certs.is_empty() {
+                return Err(Error::InvalidConfig(
+                    "ssl_cert contained no certificates".into(),
+                ));
+            }
+            let mut key_reader = BufReader::new(key_bytes.as_slice());
+            let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
+                .map_err(|e| Error::InvalidConfig(format!("invalid ssl_key PEM: {e}")))?
+                .ok_or_else(|| Error::InvalidConfig("ssl_key contained no private key".into()))?;
+            Some((certs, key))
+        }
+        (None, None) => None,
+        _ => {
+            return Err(Error::InvalidConfig(
+                "ssl_cert and ssl_key must both be provided for mTLS".into(),
+            ));
+        }
+    };
+
+    let cfg = if !tls.verify {
+        let verifier = Arc::new(NoCertificateVerification(provider));
+        let b = builder
+            .dangerous()
+            .with_custom_certificate_verifier(verifier);
+        match client_auth_pair {
+            Some((certs, key)) => b
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| Error::InvalidConfig(format!("invalid mTLS client cert/key: {e}")))?,
+            None => b.with_no_client_auth(),
+        }
+    } else {
+        let b = builder.with_root_certificates(roots);
+        match client_auth_pair {
+            Some((certs, key)) => b
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| Error::InvalidConfig(format!("invalid mTLS client cert/key: {e}")))?,
+            None => b.with_no_client_auth(),
+        }
+    };
+
+    Ok(cfg)
+}
+
+fn load_optional_pem(
+    raw: Option<&[u8]>,
+    path: Option<&std::path::Path>,
+    label: &str,
+) -> Result<Option<Vec<u8>>> {
+    if let Some(bytes) = raw {
+        return Ok(Some(bytes.to_vec()));
+    }
+    if let Some(p) = path {
+        let data = fs::read(p)
+            .map_err(|e| Error::InvalidConfig(format!("failed reading {label} {:?}: {e}", p)))?;
+        return Ok(Some(data));
+    }
+    Ok(None)
+}
+
+/// Dev-only certificate verifier when `ssl_verify=false` is explicitly requested.
+#[derive(Debug)]
+struct NoCertificateVerification(Arc<rustls::crypto::CryptoProvider>);
+
+impl ServerCertVerifier for NoCertificateVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}

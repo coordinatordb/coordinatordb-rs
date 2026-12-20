@@ -1,0 +1,430 @@
+{
+  "schema_version": 1,
+  "spec_version": "1.0.0",
+  "description": "Language-neutral conformance test vectors for CoordinatorDB HTTP clients.",
+  "dsn_valid": [
+    {
+      "name": "full_coordinatordb_dsn",
+      "dsn": "coordinatordb://analyst:s%40cret@db.example.com:24702/analytics?read_only=true&connect_timeout=5000&query_timeout=30000&session_timeout=120&path_prefix=/cdb&client_name=orders-svc",
+      "expected": {
+        "scheme": "http",
+        "host": "db.example.com",
+        "port": 24702,
+        "database": "analytics",
+        "user": "analyst",
+        "password": "s@cret",
+        "ssl": false,
+        "ssl_verify": true,
+        "connect_timeout_ms": 5000,
+        "query_timeout_ms": 30000,
+        "session_timeout_sec": 120,
+        "read_only": true,
+        "path_prefix": "/cdb",
+        "client_name": "orders-svc"
+      }
+    },
+    {
+      "name": "https_defaults_port_443",
+      "dsn": "https://db.example.com/prod?ssl_verify=false",
+      "expected": {
+        "scheme": "https",
+        "host": "db.example.com",
+        "port": 443,
+        "database": "prod",
+        "user": "",
+        "password": "",
+        "ssl": true,
+        "ssl_verify": false,
+        "connect_timeout_ms": 10000,
+        "query_timeout_ms": 0,
+        "session_timeout_sec": 60,
+        "read_only": false,
+        "path_prefix": ""
+      }
+    },
+    {
+      "name": "coordinatordb_plus_https_scheme",
+      "dsn": "coordinatordb+https://db.example.com/prod?connect_timeout=1.5s&session_timeout=1m30s",
+      "expected": {
+        "scheme": "https",
+        "host": "db.example.com",
+        "port": 443,
+        "database": "prod",
+        "user": "",
+        "password": "",
+        "ssl": true,
+        "ssl_verify": true,
+        "connect_timeout_ms": 1500,
+        "query_timeout_ms": 0,
+        "session_timeout_sec": 90,
+        "read_only": false,
+        "path_prefix": ""
+      }
+    },
+    {
+      "name": "ssl_false_with_ssl_verify_false_stays_http",
+      "dsn": "coordinatordb://127.0.0.1:24702/default?ssl=false&ssl_verify=false",
+      "expected": {
+        "scheme": "http",
+        "host": "127.0.0.1",
+        "port": 24702,
+        "database": "default",
+        "user": "",
+        "password": "",
+        "ssl": false,
+        "ssl_verify": false,
+        "connect_timeout_ms": 10000,
+        "query_timeout_ms": 0,
+        "session_timeout_sec": 60,
+        "read_only": false,
+        "path_prefix": ""
+      }
+    },
+    {
+      "name": "database_param_overrides_path",
+      "dsn": "http://127.0.0.1:24702/first?database=second&readOnly=1",
+      "expected": {
+        "scheme": "http",
+        "host": "127.0.0.1",
+        "port": 24702,
+        "database": "second",
+        "user": "",
+        "password": "",
+        "ssl": false,
+        "ssl_verify": true,
+        "connect_timeout_ms": 10000,
+        "query_timeout_ms": 0,
+        "session_timeout_sec": 60,
+        "read_only": true,
+        "path_prefix": ""
+      }
+    },
+    {
+      "name": "ipv6_host_defaults",
+      "dsn": "http://[::1]:24702/default",
+      "expected": {
+        "scheme": "http",
+        "host": "::1",
+        "port": 24702,
+        "database": "default",
+        "user": "",
+        "password": "",
+        "ssl": false,
+        "ssl_verify": true,
+        "connect_timeout_ms": 10000,
+        "query_timeout_ms": 0,
+        "session_timeout_sec": 60,
+        "read_only": false,
+        "path_prefix": ""
+      }
+    },
+    {
+      "name": "multi_host_cluster_dsn",
+      "dsn": "coordinatordb://analyst:secret@node1:24702,node2:24703,[::1]:24704/analytics?session_timeout=90",
+      "expected": {
+        "scheme": "http",
+        "host": "node1",
+        "port": 24702,
+        "endpoints": ["node1:24702", "node2:24703", "[::1]:24704"],
+        "database": "analytics",
+        "user": "analyst",
+        "password": "secret",
+        "ssl": false,
+        "ssl_verify": true,
+        "connect_timeout_ms": 10000,
+        "query_timeout_ms": 0,
+        "session_timeout_sec": 90,
+        "read_only": false,
+        "path_prefix": ""
+      }
+    },
+    {
+      "name": "on_off_booleans_and_human_durations",
+      "dsn": "coordinatordb://db.example.com/prod?SSL=on&ReadOnly=on&ConnectTimeout=5s&SessionTimeout=2m",
+      "expected": {
+        "scheme": "https",
+        "host": "db.example.com",
+        "port": 443,
+        "database": "prod",
+        "user": "",
+        "password": "",
+        "ssl": true,
+        "ssl_verify": true,
+        "connect_timeout_ms": 5000,
+        "query_timeout_ms": 0,
+        "session_timeout_sec": 120,
+        "read_only": true,
+        "path_prefix": ""
+      }
+    }
+  ],
+  "dsn_invalid": [
+    "coordinatordb://127.0.0.1:24702/a/b",
+    "coordinatordb://127.0.0.1:24702/default?ssl=notabool",
+    "coordinatordb://127.0.0.1:24702/default?ssl=false&ssl_ca=/tmp/ca.pem",
+    "coordinatordb://127.0.0.1:24702/default?ssl=false&ssl_cert=/tmp/c.pem&ssl_key=/tmp/k.pem",
+    "https://127.0.0.1:443/default?ssl=false",
+    "coordinatordb://127.0.0.1:24702/default?unknown_param=1",
+    "coordinatordb://127.0.0.1:24702/default?session_timeout=0",
+    "coordinatordb://127.0.0.1:24702/default?session_timeout=-5",
+    "coordinatordb://127.0.0.1:99999/default",
+    "postgres://127.0.0.1:5432/db"
+  ],
+  "server_errors": [
+    {
+      "http_status": 400,
+      "body": "CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table users\n",
+      "expected_code": 1002,
+      "expected_name": "UNKNOWN_TABLE",
+      "expected_message": "Unknown table users",
+      "expected_retryable": false
+    },
+    {
+      "http_status": 409,
+      "body": "CoordinatorDB::Exception [code=1110 name=TRANSACTION_CONFLICT]: Write conflict on key 42",
+      "expected_code": 1110,
+      "expected_name": "TRANSACTION_CONFLICT",
+      "expected_message": "Write conflict on key 42",
+      "expected_retryable": true
+    },
+    {
+      "http_status": 403,
+      "body": "CoordinatorDB::Exception [code=1017 name=READ_ONLY]: Cannot execute DDL in read-only mode",
+      "expected_code": 1017,
+      "expected_name": "READ_ONLY",
+      "expected_message": "Cannot execute DDL in read-only mode",
+      "expected_retryable": false
+    },
+    {
+      "http_status": 503,
+      "body": "CoordinatorDB::Exception [code=6003 name=TOO_MANY_QUERIES]: Too many simultaneous queries. Maximum: 64",
+      "expected_code": 6003,
+      "expected_name": "TOO_MANY_QUERIES",
+      "expected_message": "Too many simultaneous queries. Maximum: 64",
+      "expected_retryable": true
+    },
+    {
+      "http_status": 504,
+      "body": "CoordinatorDB::Exception [code=6005 name=TIMEOUT_EXCEEDED]: Query timed out",
+      "expected_code": 6005,
+      "expected_name": "TIMEOUT_EXCEEDED",
+      "expected_message": "Query timed out",
+      "expected_retryable": true
+    },
+    {
+      "http_status": 502,
+      "body": "Bad Gateway",
+      "expected_code": 0,
+      "expected_name": "",
+      "expected_message": "Bad Gateway",
+      "expected_retryable": false
+    }
+  ],
+  "column_types": [
+    {
+      "raw": "Nullable(Decimal(18, 4))",
+      "base_type": "Decimal",
+      "nullable": true,
+      "precision": 18,
+      "scale": 4,
+      "string_tsv": false
+    },
+    {
+      "raw": "LowCardinality(Nullable(String))",
+      "base_type": "String",
+      "nullable": true,
+      "precision": 0,
+      "scale": 0,
+      "string_tsv": true
+    },
+    {
+      "raw": "FixedString(16)",
+      "base_type": "FixedString",
+      "nullable": false,
+      "precision": 16,
+      "scale": 0,
+      "string_tsv": true
+    },
+    {
+      "raw": "DateTime64(6, 'UTC')",
+      "base_type": "DateTime64",
+      "nullable": false,
+      "precision": 26,
+      "scale": 6,
+      "timezone": "UTC",
+      "string_tsv": false
+    },
+    {
+      "raw": "SimpleAggregateFunction(sum, UInt64)",
+      "base_type": "UInt64",
+      "nullable": false,
+      "precision": 20,
+      "scale": 0,
+      "string_tsv": false
+    },
+    {
+      "raw": "SimpleAggregateFunction(1, sum, UInt64)",
+      "base_type": "UInt64",
+      "nullable": false,
+      "precision": 20,
+      "scale": 0,
+      "string_tsv": false
+    },
+    {
+      "raw": "Array(String)",
+      "base_type": "Array",
+      "nullable": false,
+      "precision": 0,
+      "scale": 0,
+      "string_tsv": false
+    },
+    {
+      "raw": "Tuple(`a b` Int8, `x,y` String)",
+      "base_type": "Tuple",
+      "nullable": false,
+      "precision": 0,
+      "scale": 0,
+      "string_tsv": false
+    },
+    {
+      "raw": "QBit(Float32, 128)",
+      "base_type": "QBit",
+      "nullable": false,
+      "precision": 0,
+      "scale": 0,
+      "string_tsv": false
+    },
+    {
+      "raw": "Nested(k String, v Int32)",
+      "base_type": "Nested",
+      "nullable": false,
+      "precision": 0,
+      "scale": 0,
+      "string_tsv": false
+    }
+  ],
+  "tsv_unescape": [
+    {
+      "raw": "a\\tb\\nc\\'d\\\\N\\0e",
+      "unescape_single_quote": true,
+      "expected": "a\tb\nc'd\\N\u0000e"
+    },
+    {
+      "raw": "['it\\'s','ok']",
+      "unescape_single_quote": false,
+      "expected": "['it\\'s','ok']"
+    },
+    {
+      "raw": "\\\\N",
+      "unescape_single_quote": true,
+      "expected": "\\N"
+    },
+    {
+      "raw": "line1\\r\\n\\b\\fend",
+      "unescape_single_quote": true,
+      "expected": "line1\r\n\b\fend"
+    }
+  ],
+  "sql_result_queries": [
+    {"sql": "SELECT 1", "is_result": true, "is_read_only": true},
+    {"sql": "  /* outer /* nested */ */ -- line\n (SELECT 1) UNION ALL (SELECT 2)", "is_result": true, "is_read_only": true},
+    {"sql": "# hash comment\nWITH x AS (SELECT 1) SELECT * FROM x", "is_result": true, "is_read_only": true},
+    {"sql": "#! shebang comment\nSELECT 1", "is_result": true, "is_read_only": true},
+    {"sql": "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x", "is_result": false, "is_read_only": false},
+    {"sql": "INSERT INTO t VALUES (1) RETURNING id", "is_result": true, "is_read_only": false},
+    {"sql": "REPLACE INTO t VALUES (1) RETURNING id", "is_result": true, "is_read_only": false},
+    {"sql": "UPDATE t SET x = 2 WHERE id = 1 RETURNING *", "is_result": true, "is_read_only": false},
+    {"sql": "DELETE FROM t WHERE id = 1 RETURNING id", "is_result": true, "is_read_only": false},
+    {"sql": "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET x = 1 RETURNING t.id", "is_result": true, "is_read_only": false},
+    {"sql": "CREATE TABLE t (id UInt64)", "is_result": false, "is_read_only": false},
+    {"sql": "SHOW TABLES", "is_result": true, "is_read_only": true},
+    {"sql": "DESCRIBE TABLE t", "is_result": true, "is_read_only": true},
+    {"sql": "EXPLAIN SELECT 1", "is_result": true, "is_read_only": true}
+  ],
+  "sql_placeholders": [
+    {
+      "sql": "SELECT '?' AS q, /* ? /* ? */ */ id FROM t WHERE name = ? AND tag = $tag$has ? inside$tag$ AND score > ? -- ?\n# ?\n",
+      "expected_count": 2
+    },
+    {
+      "sql": "SELECT $$not a ? placeholder$$, $1$also ? ignored$1$, ? + ?",
+      "expected_count": 2
+    },
+    {
+      "sql": "SELECT 'it\\'s ?', \"col\\\"?\", `col\\`?`, ?",
+      "expected_count": 1
+    },
+    {
+      "sql": "SELECT 1 WHERE a = ? #! ignored ?\nAND b = ?",
+      "expected_count": 2
+    }
+  ],
+  "sql_use_database": [
+    {"sql": "USE analytics", "expected": "analytics"},
+    {"sql": "  /* comment */ USE `my_db`; ", "expected": "my_db"},
+    {"sql": "USE \"quoted\"\"db\"", "expected": "quoted\"db"},
+    {"sql": "USE \"esc\\\"db\"", "expected": "esc\"db"},
+    {"sql": "USE `esc\\`db`", "expected": "esc`db"},
+    {"sql": "SELECT 1", "expected": ""}
+  ],
+  "sql_prepare_format": [
+    {
+      "sql": "SELECT 1;",
+      "format": "tsv_with_column_names_and_types",
+      "expected": "SELECT 1\nFORMAT tsv_with_column_names_and_types"
+    },
+    {
+      "sql": "SELECT 1 FORMAT json_lines",
+      "format": "tsv_with_column_names_and_types",
+      "expected": "SELECT 1 FORMAT json_lines"
+    },
+    {
+      "sql": "SELECT * FROM format t",
+      "format": "tsv_with_column_names_and_types",
+      "expected": "SELECT * FROM format t\nFORMAT tsv_with_column_names_and_types"
+    },
+    {
+      "sql": "CREATE TABLE t (id UInt64)",
+      "format": "tsv_with_column_names_and_types",
+      "expected": "CREATE TABLE t (id UInt64)"
+    }
+  ],
+  "quote_identifier": [
+    {"raw": "sp1", "expected": "\"sp1\""},
+    {"raw": "a b", "expected": "\"a b\""},
+    {"raw": "a\"b", "expected": "\"a\"\"b\""},
+    {"raw": "a\\\"; DROP TABLE x; --", "expected": "\"a\\\\\"\"; DROP TABLE x; --\""}
+  ],
+  "sql_literal_encoding": [
+    {"kind": "null", "expected": "NULL"},
+    {"kind": "bool", "value": true, "expected": "true"},
+    {"kind": "bool", "value": false, "expected": "false"},
+    {"kind": "int64", "value": "-42", "expected": "-42"},
+    {"kind": "uint64", "value": "18446744073709551615", "expected": "18446744073709551615"},
+    {"kind": "int128", "value": "170141183460469231731687303715884105727", "expected": "to_int128('170141183460469231731687303715884105727')"},
+    {"kind": "uint128", "value": "340282366920938463463374607431768211455", "expected": "to_uint128('340282366920938463463374607431768211455')"},
+    {"kind": "uint256", "value": "340282366920938463463374607431768211456", "expected": "to_uint256('340282366920938463463374607431768211456')"},
+    {"kind": "float64_nan", "expected": "CAST('nan' AS Float64)"},
+    {"kind": "float64_pos_inf", "expected": "CAST('inf' AS Float64)"},
+    {"kind": "float64_neg_inf", "expected": "CAST('-inf' AS Float64)"},
+    {"kind": "decimal", "value": "19.99", "expected": "19.99"},
+    {"kind": "decimal", "value": "12345678901234567890123456.1234567891", "expected": "CAST('12345678901234567890123456.1234567891' AS Decimal(36, 10))"},
+    {"kind": "string", "value": "it's\ta\\line\n\u0000", "expected": "'it\\'s\\ta\\\\line\\n\\0'"},
+    {"kind": "bytes_hex", "value": "00ff0a", "expected": "hex_decode('00ff0a')"},
+    {"kind": "date", "value": "2026-12-20", "expected": "to_date('2026-12-20')"},
+    {"kind": "datetime_utc", "value": "2026-12-20T12:34:56Z", "expected": "CAST('2026-12-20 12:34:56' AS DateTime('UTC'))"},
+    {"kind": "uuid", "value": "550e8400-e29b-41d4-a716-446655440000", "expected": "to_uuid('550e8400-e29b-41d4-a716-446655440000')"},
+    {"kind": "array_int64", "value": [1, 2, 3], "expected": "[1, 2, 3]"},
+    {"kind": "map_string_int64", "value": {"a": 1, "b": 2}, "expected": "map('a', 1, 'b', 2)"}
+  ],
+  "http_param_encoding": [
+    {"kind": "null", "expected": "\\N"},
+    {"kind": "bool", "value": true, "expected": "true"},
+    {"kind": "int64", "value": "-42", "expected": "-42"},
+    {"kind": "float64_nan", "expected": "nan"},
+    {"kind": "float64_pos_inf", "expected": "inf"},
+    {"kind": "string", "value": "hello world", "expected": "hello world"},
+    {"kind": "array_string", "value": ["a", "it's"], "expected": "['a','it\\'s']"},
+    {"kind": "map_string_int64", "value": {"a": 1, "b": 2}, "expected": "{'a':1,'b':2}"}
+  ]
+}

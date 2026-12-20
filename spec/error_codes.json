@@ -1,0 +1,1022 @@
+{
+  "schema_version": 1,
+  "spec_version": "1.0.0",
+  "source": "database/crates/coordinator-types/src/error_code.rs",
+  "codes": [
+    {
+      "code": 1000,
+      "name": "SQL_ERROR",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1001,
+      "name": "SYNTAX_ERROR",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1002,
+      "name": "UNKNOWN_TABLE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1003,
+      "name": "UNKNOWN_COLUMN",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1004,
+      "name": "UNKNOWN_DATABASE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1005,
+      "name": "UNKNOWN_INDEX",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1006,
+      "name": "UNKNOWN_VIEW",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1008,
+      "name": "UNKNOWN_FUNCTION",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1010,
+      "name": "OBJECT_ALREADY_EXISTS",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1011,
+      "name": "AMBIGUOUS_COLUMN",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1012,
+      "name": "INVALID_ARGUMENT",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1013,
+      "name": "UNSUPPORTED_FEATURE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1014,
+      "name": "INVALID_TRANSACTION_STATE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1017,
+      "name": "READ_ONLY",
+      "category": "sql",
+      "http_status": 403,
+      "retryable": false
+    },
+    {
+      "code": 1018,
+      "name": "TYPE_MISMATCH",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1021,
+      "name": "STRING_TOO_LONG",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1025,
+      "name": "INCORRECT_DATA",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1026,
+      "name": "INCOMPLETE_INPUT",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1027,
+      "name": "COLUMN_COUNT_MISMATCH",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1028,
+      "name": "WRONG_ARGUMENT_COUNT",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1029,
+      "name": "FUNCTION_MISUSE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1030,
+      "name": "UNKNOWN_WINDOW",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1031,
+      "name": "CIRCULAR_REFERENCE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1032,
+      "name": "SQL_LIMIT_EXCEEDED",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1033,
+      "name": "INVALID_DEFINITION",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1035,
+      "name": "DEPENDENT_OBJECTS_EXIST",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1036,
+      "name": "DUPLICATE_COLUMN",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1037,
+      "name": "UNKNOWN_TYPE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1038,
+      "name": "INVALID_TYPE_DEFINITION",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1039,
+      "name": "DATA_TYPE_CANNOT_BE_USED_IN_TABLES",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1040,
+      "name": "ILLEGAL_TYPE_OF_ARGUMENT",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1041,
+      "name": "NO_COMMON_TYPE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1042,
+      "name": "CANNOT_CONVERT_TYPE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1043,
+      "name": "CANNOT_PARSE_TEXT",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1044,
+      "name": "UNKNOWN_ELEMENT_OF_ENUM",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1045,
+      "name": "DECIMAL_OVERFLOW",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1046,
+      "name": "TOO_LARGE_STRING_SIZE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1047,
+      "name": "ILLEGAL_DIVISION",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1048,
+      "name": "UNKNOWN_TIMEZONE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1049,
+      "name": "SIZES_OF_ARRAYS_DONT_MATCH",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1050,
+      "name": "SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1051,
+      "name": "INCORRECT_RESULT_OF_SCALAR_SUBQUERY",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1052,
+      "name": "CANNOT_PARSE_NUMBER",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1053,
+      "name": "CANNOT_PARSE_BOOL",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1054,
+      "name": "CANNOT_PARSE_DATE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1055,
+      "name": "CANNOT_PARSE_DATETIME",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1056,
+      "name": "CANNOT_PARSE_UUID",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1057,
+      "name": "CANNOT_PARSE_IPV4",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1058,
+      "name": "CANNOT_PARSE_IPV6",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1059,
+      "name": "CANNOT_READ_ARRAY_FROM_TEXT",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1060,
+      "name": "CANNOT_READ_MAP_FROM_TEXT",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1061,
+      "name": "CANNOT_PARSE_INPUT_ASSERTION_FAILED",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1062,
+      "name": "CANNOT_PARSE_QUOTED_STRING",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1063,
+      "name": "UNEXPECTED_DATA_AFTER_PARSED_VALUE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1064,
+      "name": "ARGUMENT_OUT_OF_BOUND",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1065,
+      "name": "ATTEMPT_TO_READ_AFTER_EOF",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1066,
+      "name": "UNSUPPORTED_COLLATION_LOCALE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1067,
+      "name": "BAD_COLLATION",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1068,
+      "name": "EXPECTED_ALL_OR_DISTINCT",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1069,
+      "name": "TOO_DEEP_RECURSION",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1070,
+      "name": "INVALID_LIMIT_EXPRESSION",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1071,
+      "name": "UNKNOWN_STORAGE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1072,
+      "name": "UNKNOWN_INDEX_TYPE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1073,
+      "name": "UNKNOWN_SETTING",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1074,
+      "name": "INVALID_SETTING_VALUE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1075,
+      "name": "INVALID_ENGINE_ARGUMENTS",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1078,
+      "name": "TEXT_INDEX_NOT_SUPPORTED_BY_ENGINE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1079,
+      "name": "UPDATE_DELETE_NOT_SUPPORTED_BY_ENGINE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1085,
+      "name": "SORTING_KEY_NOT_SUPPORTED_BY_ENGINE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1086,
+      "name": "COLUMN_TYPE_NOT_SUPPORTED_BY_ENGINE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1088,
+      "name": "SORTING_KEY_ELEMENT_NOT_A_STORED_COLUMN",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1089,
+      "name": "DUPLICATE_SORTING_KEY_COLUMN",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1090,
+      "name": "PRIMARY_KEY_NOT_PREFIX_OF_SORTING_KEY",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1091,
+      "name": "TOO_MANY_PARTS",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": true
+    },
+    {
+      "code": 1092,
+      "name": "ALTER_SETTINGS_NOT_SUPPORTED_BY_ENGINE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1093,
+      "name": "READONLY_SETTING",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1094,
+      "name": "SETTING_CONSTRAINT_VIOLATION",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1095,
+      "name": "MERGES_STOPPED",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1096,
+      "name": "ALTER_OF_COLUMN_IS_FORBIDDEN",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1097,
+      "name": "CANNOT_UPDATE_COLUMN",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1098,
+      "name": "UNFINISHED",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1099,
+      "name": "MULTIPLE_ASSIGNMENTS_TO_COLUMN",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1100,
+      "name": "NOT_FOUND_COLUMN_IN_BLOCK",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1101,
+      "name": "NOT_AN_AGGREGATE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1102,
+      "name": "FUNCTION_THROW_IF_VALUE_IS_NON_ZERO",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1103,
+      "name": "TOO_LARGE_ARRAY_SIZE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1104,
+      "name": "CANNOT_EXTRACT_TABLE_STRUCTURE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1105,
+      "name": "CLUSTER_DOESNT_EXIST",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1106,
+      "name": "ACCESS_DENIED",
+      "category": "sql",
+      "http_status": 403,
+      "retryable": false
+    },
+    {
+      "code": 1107,
+      "name": "UNKNOWN_DICTIONARY",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1108,
+      "name": "CONCURRENT_DDL",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": true
+    },
+    {
+      "code": 1109,
+      "name": "UNKNOWN_PROJECTION",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1110,
+      "name": "TRANSACTION_CONFLICT",
+      "category": "sql",
+      "http_status": 409,
+      "retryable": true
+    },
+    {
+      "code": 1111,
+      "name": "UNKNOWN_SAVEPOINT",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1112,
+      "name": "UNKNOWN_QUERY_PARAMETER",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1113,
+      "name": "INVALID_PARAMETER_COUNT",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1114,
+      "name": "PREPARED_STATEMENT_ALREADY_EXISTS",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1115,
+      "name": "UNKNOWN_PREPARED_STATEMENT",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1116,
+      "name": "GENERATED_ALWAYS_COLUMN",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1117,
+      "name": "SEQUENCE_EXHAUSTED",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1118,
+      "name": "TOO_MANY_GROUPING_SETS",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1119,
+      "name": "CONFLICT_TARGET_REQUIRED",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1120,
+      "name": "MATERIALIZED_VIEW_CYCLE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1121,
+      "name": "TRIGGER_RECURSION_LIMIT",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1122,
+      "name": "PROCEDURE_RECURSION_LIMIT",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1123,
+      "name": "PROCEDURE_EXCEPTION",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1124,
+      "name": "NO_DATA_FOUND",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1125,
+      "name": "TOO_MANY_ROWS",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1126,
+      "name": "TOO_MANY_PARTITIONS",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1127,
+      "name": "PARTITIONING_NOT_SUPPORTED_BY_ENGINE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1128,
+      "name": "UNKNOWN_PARTITION",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1129,
+      "name": "UNKNOWN_NODE",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 1130,
+      "name": "NODE_ALREADY_EXISTS",
+      "category": "sql",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 2000,
+      "name": "FORMAT_ERROR",
+      "category": "format",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 2001,
+      "name": "CHECKSUM_DOESNT_MATCH",
+      "category": "format",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 2002,
+      "name": "CANNOT_DECOMPRESS",
+      "category": "format",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 2003,
+      "name": "TOO_MANY_UNEXPECTED_DATA_PARTS",
+      "category": "format",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 3000,
+      "name": "IO_ERROR",
+      "category": "io",
+      "http_status": 500,
+      "retryable": false
+    },
+    {
+      "code": 3002,
+      "name": "DATABASE_IN_USE",
+      "category": "io",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 3003,
+      "name": "OBJECT_STORAGE_ERROR",
+      "category": "io",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 3004,
+      "name": "OBJECT_STORAGE_READ_ONLY",
+      "category": "io",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 3005,
+      "name": "UNKNOWN_STORAGE_CONNECTION",
+      "category": "io",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 4000,
+      "name": "CONSTRAINT_VIOLATION",
+      "category": "constraint",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 4004,
+      "name": "CHECK_VIOLATION",
+      "category": "constraint",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 4005,
+      "name": "UNIQUE_VIOLATION",
+      "category": "constraint",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 4006,
+      "name": "FOREIGN_KEY_VIOLATION",
+      "category": "constraint",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 5000,
+      "name": "UNKNOWN_ERROR",
+      "category": "server",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 5001,
+      "name": "PROTOCOL_ERROR",
+      "category": "server",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 5002,
+      "name": "CONFIGURATION_ERROR",
+      "category": "server",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 5003,
+      "name": "RESPONSE_TOO_LARGE",
+      "category": "server",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 5004,
+      "name": "INTERNAL_ERROR",
+      "category": "server",
+      "http_status": 500,
+      "retryable": false
+    },
+    {
+      "code": 5006,
+      "name": "REQUEST_TOO_LARGE",
+      "category": "server",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 5007,
+      "name": "AUTHENTICATION_REQUIRED",
+      "category": "server",
+      "http_status": 401,
+      "retryable": false
+    },
+    {
+      "code": 5008,
+      "name": "AUTHENTICATION_FAILED",
+      "category": "server",
+      "http_status": 401,
+      "retryable": false
+    },
+    {
+      "code": 5009,
+      "name": "NO_METASTORE_QUORUM",
+      "category": "server",
+      "http_status": 400,
+      "retryable": true
+    },
+    {
+      "code": 5010,
+      "name": "NOT_METASTORE_LEADER",
+      "category": "server",
+      "http_status": 400,
+      "retryable": true
+    },
+    {
+      "code": 5011,
+      "name": "SHARD_FAILOVER_IN_PROGRESS",
+      "category": "server",
+      "http_status": 400,
+      "retryable": true
+    },
+    {
+      "code": 5012,
+      "name": "DISTRIBUTED_TX_OUTCOME_UNKNOWN",
+      "category": "server",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 6001,
+      "name": "QUERY_MEMORY_LIMIT_EXCEEDED",
+      "category": "resource_limit",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 6002,
+      "name": "SERVER_MEMORY_LIMIT_EXCEEDED",
+      "category": "resource_limit",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 6003,
+      "name": "TOO_MANY_QUERIES",
+      "category": "resource_limit",
+      "http_status": 400,
+      "retryable": true
+    },
+    {
+      "code": 6004,
+      "name": "TOO_MANY_CONNECTIONS",
+      "category": "resource_limit",
+      "http_status": 400,
+      "retryable": true
+    },
+    {
+      "code": 6005,
+      "name": "TIMEOUT_EXCEEDED",
+      "category": "resource_limit",
+      "http_status": 504,
+      "retryable": true
+    },
+    {
+      "code": 6006,
+      "name": "TOO_MANY_RETRIES_TO_FETCH_PARTS",
+      "category": "resource_limit",
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 6007,
+      "name": "QUERY_WAS_CANCELLED",
+      "category": "resource_limit",
+      "http_status": 400,
+      "retryable": false
+    }
+  ]
+}

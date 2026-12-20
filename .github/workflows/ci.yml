@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build & Test (Rust ${{ matrix.toolchain }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ['stable']
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify formatting, lints, and spec integrity
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
+          python3 -c '
+          import json
+          for p in ("spec/error_codes.json", "spec/formats.json", "spec/conformance.json"):
+              data = json.load(open(p, encoding="utf-8"))
+              assert data.get("spec_version"), f"{p} missing spec_version"
+          '
+
+      - name: Install CoordinatorDB binary for live integration tests
+        run: |
+          set -euo pipefail
+          curl -fsSL https://coordinatordb.com/install | bash
+          chmod +x ./coordinator-db
+          ./coordinator-db --version
+
+      - name: Run unit, conformance, and live integration tests
+        env:
+          COORDINATORDB_BINARY: ${{ github.workspace }}/coordinator-db
+        run: |
+          set -euo pipefail
+          cargo test --all-targets
