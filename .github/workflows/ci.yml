@@ -45,7 +45,27 @@ jobs:
       - name: Install CoordinatorDB binary for live integration tests
         run: |
           set -euo pipefail
-          curl -fsSL https://coordinatordb.com/install | bash
+          if ! curl -fsSL https://coordinatordb.com/install | bash; then
+            echo "Latest release assets unavailable; falling back to most recent release with Linux x86_64 binary"
+            release_tag="$(
+              curl -fsSL -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/coordinatordb/coordinatordb/releases?per_page=10" \
+              | jq -r '
+                  first(
+                    .[]
+                    | select((.draft | not) and (.prerelease | not))
+                    | select(
+                        (.assets | map(.name) | index("coordinator-db-x86_64-unknown-linux-gnu.tar.gz")) != null
+                        and (.assets | map(.name) | index("SHA256SUMS.txt")) != null
+                      )
+                    | .tag_name
+                  ) // empty
+                '
+            )"
+            test -n "$release_tag"
+            echo "Installing CoordinatorDB release ${release_tag}"
+            curl -fsSL https://coordinatordb.com/install | COORDINATORDB_VERSION="$release_tag" bash
+          fi
           chmod +x ./coordinator-db
           ./coordinator-db --version
 
