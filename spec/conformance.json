@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "spec_version": "1.0.0",
+  "spec_version": "2.0.0",
   "description": "Language-neutral conformance test vectors for CoordinatorDB HTTP clients.",
   "dsn_valid": [
     {
@@ -218,6 +218,148 @@
       "expected_name": "",
       "expected_message": "Bad Gateway",
       "expected_retryable": false
+    }
+  ],
+  "error_subtypes": [
+    {
+      "http_status": 401,
+      "body": "CoordinatorDB::Exception [code=5007 name=AUTHENTICATION_REQUIRED]: Authentication required",
+      "expected_code": 5007,
+      "expected_name": "AUTHENTICATION_REQUIRED",
+      "expected_subtype": "authentication"
+    },
+    {
+      "http_status": 401,
+      "body": "CoordinatorDB::Exception [code=5008 name=AUTHENTICATION_FAILED]: Invalid username or password",
+      "expected_code": 5008,
+      "expected_name": "AUTHENTICATION_FAILED",
+      "expected_subtype": "authentication"
+    },
+    {
+      "http_status": 403,
+      "body": "CoordinatorDB::Exception [code=1017 name=READ_ONLY]: Cannot execute DDL in read-only mode",
+      "expected_code": 1017,
+      "expected_name": "READ_ONLY",
+      "expected_subtype": "permission"
+    },
+    {
+      "http_status": 403,
+      "body": "CoordinatorDB::Exception [code=1106 name=ACCESS_DENIED]: Not enough privileges",
+      "expected_code": 1106,
+      "expected_name": "ACCESS_DENIED",
+      "expected_subtype": "permission"
+    },
+    {
+      "http_status": 409,
+      "body": "CoordinatorDB::Exception [code=1110 name=TRANSACTION_CONFLICT]: Write conflict on key 42",
+      "expected_code": 1110,
+      "expected_name": "TRANSACTION_CONFLICT",
+      "expected_subtype": "transaction_conflict"
+    },
+    {
+      "http_status": 400,
+      "body": "CoordinatorDB::Exception [code=4000 name=CONSTRAINT_VIOLATION]: Constraint violation on column x",
+      "expected_code": 4000,
+      "expected_name": "CONSTRAINT_VIOLATION",
+      "expected_subtype": "constraint_violation"
+    },
+    {
+      "http_status": 400,
+      "body": "CoordinatorDB::Exception [code=4005 name=UNIQUE_VIOLATION]: Duplicate key value violates unique constraint",
+      "expected_code": 4005,
+      "expected_name": "UNIQUE_VIOLATION",
+      "expected_subtype": "constraint_violation"
+    },
+    {
+      "http_status": 400,
+      "body": "CoordinatorDB::Exception [code=1091 name=TOO_MANY_PARTS]: Too many parts (301)",
+      "expected_code": 1091,
+      "expected_name": "TOO_MANY_PARTS",
+      "expected_subtype": "rate_limit"
+    },
+    {
+      "http_status": 503,
+      "body": "CoordinatorDB::Exception [code=6003 name=TOO_MANY_QUERIES]: Too many simultaneous queries. Maximum: 64",
+      "expected_code": 6003,
+      "expected_name": "TOO_MANY_QUERIES",
+      "expected_subtype": "rate_limit"
+    },
+    {
+      "http_status": 504,
+      "body": "CoordinatorDB::Exception [code=6005 name=TIMEOUT_EXCEEDED]: Query timed out",
+      "expected_code": 6005,
+      "expected_name": "TIMEOUT_EXCEEDED",
+      "expected_subtype": "rate_limit"
+    },
+    {
+      "http_status": 400,
+      "body": "CoordinatorDB::Exception [code=5009 name=NO_METASTORE_QUORUM]: Metastore quorum unavailable",
+      "expected_code": 5009,
+      "expected_name": "NO_METASTORE_QUORUM",
+      "expected_subtype": "cluster_failover"
+    },
+    {
+      "http_status": 400,
+      "body": "CoordinatorDB::Exception [code=5010 name=NOT_METASTORE_LEADER]: Node is not metastore leader",
+      "expected_code": 5010,
+      "expected_name": "NOT_METASTORE_LEADER",
+      "expected_subtype": "cluster_failover"
+    },
+    {
+      "http_status": 400,
+      "body": "CoordinatorDB::Exception [code=5011 name=SHARD_FAILOVER_IN_PROGRESS]: Shard failover in progress",
+      "expected_code": 5011,
+      "expected_name": "SHARD_FAILOVER_IN_PROGRESS",
+      "expected_subtype": "cluster_failover"
+    },
+    {
+      "http_status": 400,
+      "body": "CoordinatorDB::Exception [code=1001 name=SYNTAX_ERROR]: Unexpected token at line 1",
+      "expected_code": 1001,
+      "expected_name": "SYNTAX_ERROR",
+      "expected_subtype": "sql"
+    },
+    {
+      "http_status": 400,
+      "body": "CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table users",
+      "expected_code": 1002,
+      "expected_name": "UNKNOWN_TABLE",
+      "expected_subtype": "sql"
+    },
+    {
+      "http_status": 400,
+      "body": "CoordinatorDB::Exception [code=2000 name=FORMAT_ERROR]: Invalid Parquet magic bytes",
+      "expected_code": 2000,
+      "expected_name": "FORMAT_ERROR",
+      "expected_subtype": "coordinator"
+    },
+    {
+      "http_status": 500,
+      "body": "CoordinatorDB::Exception [code=3000 name=IO_ERROR]: Disk I/O failure",
+      "expected_code": 3000,
+      "expected_name": "IO_ERROR",
+      "expected_subtype": "coordinator"
+    },
+    {
+      "http_status": 500,
+      "body": "CoordinatorDB::Exception [code=5004 name=INTERNAL_ERROR]: Unexpected internal state",
+      "expected_code": 5004,
+      "expected_name": "INTERNAL_ERROR",
+      "expected_subtype": "coordinator"
+    },
+    {
+      "http_status": 502,
+      "body": "Bad Gateway",
+      "expected_code": 0,
+      "expected_name": "",
+      "expected_subtype": "coordinator"
+    },
+    {
+      "http_status": 503,
+      "body": "Service Unavailable",
+      "expected_code": 0,
+      "expected_name": "",
+      "expected_subtype": "rate_limit"
     }
   ],
   "column_types": [

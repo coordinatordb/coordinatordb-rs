@@ -1,5 +1,6 @@
-//! Structured CoordinatorDB error types and all 145 canonical engine error codes
-//! synchronized with `spec/error_codes.json`.
+//! Structured CoordinatorDB error types, typed server error classification
+//! (`ServerErrorKind`), and all 147 canonical engine error codes synchronized
+//! with `spec/error_codes.json` and `spec/conformance.json`.
 
 use std::fmt;
 use std::io;
@@ -305,6 +306,10 @@ impl ErrorCode {
     pub const TOO_MANY_RETRIES_TO_FETCH_PARTS: Self = Self(6006);
     /// `QUERY_WAS_CANCELLED` (`6007`).
     pub const QUERY_WAS_CANCELLED: Self = Self(6007);
+    /// `ASYNC_INSERT_QUEUE_FULL` (`6008`).
+    pub const ASYNC_INSERT_QUEUE_FULL: Self = Self(6008);
+    /// `ASYNC_INSERT_TIMEOUT` (`6009`).
+    pub const ASYNC_INSERT_TIMEOUT: Self = Self(6009);
 
     /// Slice of every canonical error code defined by CoordinatorDB.
     pub const ALL: &'static [Self] = &[
@@ -453,6 +458,8 @@ impl ErrorCode {
         Self::TIMEOUT_EXCEEDED,
         Self::TOO_MANY_RETRIES_TO_FETCH_PARTS,
         Self::QUERY_WAS_CANCELLED,
+        Self::ASYNC_INSERT_QUEUE_FULL,
+        Self::ASYNC_INSERT_TIMEOUT,
     ];
 
     /// Returns the numeric code value.
@@ -609,6 +616,8 @@ impl ErrorCode {
             6005 => "TIMEOUT_EXCEEDED",
             6006 => "TOO_MANY_RETRIES_TO_FETCH_PARTS",
             6007 => "QUERY_WAS_CANCELLED",
+            6008 => "ASYNC_INSERT_QUEUE_FULL",
+            6009 => "ASYNC_INSERT_TIMEOUT",
             _ => "",
         }
     }
@@ -639,6 +648,8 @@ impl ErrorCode {
             6003 => 503,
             6004 => 503,
             6005 => 504,
+            6008 => 503,
+            6009 => 504,
             _ => 400,
         }
     }
@@ -668,6 +679,50 @@ impl fmt::Display for ErrorCode {
     }
 }
 
+/// Deterministic typed classification for CoordinatorDB server errors
+/// (`CLIENT_CONTRACT.md` §9.5 and `spec/conformance.json::error_subtypes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ServerErrorKind {
+    /// Authentication missing or failed (`5007`, `5008`, or HTTP `401`).
+    Authentication,
+    /// Read-only or access denied (`1017`, `1106`, or HTTP `403`).
+    Permission,
+    /// MVCC transaction write conflict (`1110`, or HTTP `409`).
+    TransactionConflict,
+    /// Table/column constraint violation (`4000..=4999`).
+    ConstraintViolation,
+    /// Resource limit / throttling / timeout (`1091`, `6000..=6999`, or HTTP `503`/`504`).
+    RateLimit,
+    /// Cluster metastore or shard failover (`5009`, `5010`, `5011`).
+    ClusterFailover,
+    /// SQL syntax, schema, type, or semantic error (remaining `1000..=1999`).
+    Sql,
+    /// Other server, format, I/O, internal, or unparsed proxy error.
+    Coordinator,
+}
+
+impl ServerErrorKind {
+    /// Canonical lowercase subtype identifier matching `spec/conformance.json::error_subtypes`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Authentication => "authentication",
+            Self::Permission => "permission",
+            Self::TransactionConflict => "transaction_conflict",
+            Self::ConstraintViolation => "constraint_violation",
+            Self::RateLimit => "rate_limit",
+            Self::ClusterFailover => "cluster_failover",
+            Self::Sql => "sql",
+            Self::Coordinator => "coordinator",
+        }
+    }
+}
+
+impl fmt::Display for ServerErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Structured error returned by the CoordinatorDB HTTP server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerError {
@@ -686,8 +741,50 @@ pub struct ServerError {
 }
 
 impl ServerError {
+    /// Classifies this server error deterministically into a [`ServerErrorKind`]
+    /// following the strict top-to-bottom precedence in `CLIENT_CONTRACT.md` §9.5.
+    pub const fn kind(&self) -> ServerErrorKind {
+        let code = self.code.0;
+        if code == 5007 || code == 5008 || self.http_status == 401 {
+            return ServerErrorKind::Authentication;
+        }
+        if code == 1017 || code == 1106 || self.http_status == 403 {
+            return ServerErrorKind::Permission;
+        }
+        if code == 1110 || self.http_status == 409 {
+            return ServerErrorKind::TransactionConflict;
+        }
+        if code >= 4000 && code <= 4999 {
+            return ServerErrorKind::ConstraintViolation;
+        }
+        if code == 1091
+            || (code >= 6000 && code <= 6999)
+            || self.http_status == 503
+            || self.http_status == 504
+        {
+            return ServerErrorKind::RateLimit;
+        }
+        if code == 5009 || code == 5010 || code == 5011 {
+            return ServerErrorKind::ClusterFailover;
+        }
+        if code >= 1000 && code <= 1999 {
+            return ServerErrorKind::Sql;
+        }
+        ServerErrorKind::Coordinator
+    }
+
+    /// Alias for [`ServerError::kind`].
+    pub const fn subtype(&self) -> ServerErrorKind {
+        self.kind()
+    }
+
     /// Returns `true` if this error matches the given canonical numeric [`ErrorCode`].
     pub fn is_code(&self, code: ErrorCode) -> bool {
+        self.code == code
+    }
+
+    /// Alias for [`ServerError::is_code`].
+    pub fn has_code(&self, code: ErrorCode) -> bool {
         self.code == code
     }
 
@@ -701,9 +798,44 @@ impl ServerError {
         self.code.is_retryable() || matches!(self.http_status, 409 | 503 | 504)
     }
 
-    /// Returns `true` when the error indicates cluster failover (`5009`, `5010`, `5011`).
-    pub fn is_cluster_failover(&self) -> bool {
-        self.code.is_cluster_failover()
+    /// Returns `true` when classified as [`ServerErrorKind::Authentication`].
+    pub const fn is_authentication(&self) -> bool {
+        matches!(self.kind(), ServerErrorKind::Authentication)
+    }
+
+    /// Returns `true` when classified as [`ServerErrorKind::Permission`].
+    pub const fn is_permission(&self) -> bool {
+        matches!(self.kind(), ServerErrorKind::Permission)
+    }
+
+    /// Returns `true` when classified as [`ServerErrorKind::TransactionConflict`].
+    pub const fn is_transaction_conflict(&self) -> bool {
+        matches!(self.kind(), ServerErrorKind::TransactionConflict)
+    }
+
+    /// Returns `true` when classified as [`ServerErrorKind::ConstraintViolation`].
+    pub const fn is_constraint_violation(&self) -> bool {
+        matches!(self.kind(), ServerErrorKind::ConstraintViolation)
+    }
+
+    /// Returns `true` when classified as [`ServerErrorKind::RateLimit`].
+    pub const fn is_rate_limit(&self) -> bool {
+        matches!(self.kind(), ServerErrorKind::RateLimit)
+    }
+
+    /// Returns `true` when classified as [`ServerErrorKind::ClusterFailover`] (`5009`, `5010`, `5011`).
+    pub const fn is_cluster_failover(&self) -> bool {
+        matches!(self.kind(), ServerErrorKind::ClusterFailover)
+    }
+
+    /// Returns `true` when classified as [`ServerErrorKind::Sql`].
+    pub const fn is_sql(&self) -> bool {
+        matches!(self.kind(), ServerErrorKind::Sql)
+    }
+
+    /// Returns `true` when classified as [`ServerErrorKind::Coordinator`].
+    pub const fn is_coordinator(&self) -> bool {
+        matches!(self.kind(), ServerErrorKind::Coordinator)
     }
 }
 
@@ -793,8 +925,10 @@ pub enum Error {
     Connection {
         /// Human-readable description.
         message: String,
-        /// `true` only when connection failed before any request bytes were sent.
-        pre_connect: bool,
+        /// `true` only when connection/dial failed strictly before any request bytes were sent.
+        dial_failed: bool,
+        /// `true` when the transport failure was caused by a timeout.
+        timed_out: bool,
         /// Optional underlying source error.
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
@@ -804,6 +938,12 @@ pub enum Error {
     Protocol(String),
     /// Value/column/composite decoding failure.
     Decode(String),
+    /// Query expected at least one row (`one()`, `scalar()`), but returned 0 rows.
+    NoRows,
+    /// Query expected exactly one row (`one()`), but returned more than 1 row.
+    TooManyRows,
+    /// Client or resource handle has been closed.
+    Closed,
     /// Another streaming cursor or batch is currently active on this stateful session.
     SessionBusy,
     /// Stateful session has already been closed.
@@ -827,9 +967,19 @@ impl Error {
         }
     }
 
+    /// Returns the [`ServerErrorKind`] if this is [`Error::Server`].
+    pub fn server_kind(&self) -> Option<ServerErrorKind> {
+        self.as_server().map(ServerError::kind)
+    }
+
     /// Returns `true` if this is a server error with the given canonical [`ErrorCode`].
     pub fn is_code(&self, code: ErrorCode) -> bool {
         self.as_server().is_some_and(|s| s.code == code)
+    }
+
+    /// Alias for [`Error::is_code`].
+    pub fn has_code(&self, code: ErrorCode) -> bool {
+        self.is_code(code)
     }
 
     /// Returns `true` if this error is retryable on safe/idempotent operations.
@@ -841,20 +991,107 @@ impl Error {
         }
     }
 
+    /// Returns `true` if this is an authentication server error (`5007`, `5008`, HTTP `401`).
+    pub fn is_authentication(&self) -> bool {
+        self.as_server().is_some_and(ServerError::is_authentication)
+    }
+
+    /// Returns `true` if this is a permission server error (`1017`, `1106`, HTTP `403`).
+    pub fn is_permission(&self) -> bool {
+        self.as_server().is_some_and(ServerError::is_permission)
+    }
+
+    /// Returns `true` if this is a transaction conflict server error (`1110`, HTTP `409`).
+    pub fn is_transaction_conflict(&self) -> bool {
+        self.as_server()
+            .is_some_and(ServerError::is_transaction_conflict)
+    }
+
+    /// Returns `true` if this is a constraint violation server error (`4000..=4999`).
+    pub fn is_constraint_violation(&self) -> bool {
+        self.as_server()
+            .is_some_and(ServerError::is_constraint_violation)
+    }
+
+    /// Returns `true` if this is a rate-limit / resource-limit server error (`1091`, `6000..=6999`, HTTP `503`/`504`).
+    pub fn is_rate_limit(&self) -> bool {
+        self.as_server().is_some_and(ServerError::is_rate_limit)
+    }
+
     /// Returns `true` if this error indicates cluster leader/shard failover (`5009`/`5010`/`5011`).
     pub fn is_cluster_failover(&self) -> bool {
         self.as_server()
             .is_some_and(ServerError::is_cluster_failover)
     }
 
-    /// Returns `true` ONLY when a transport failure occurred strictly before any bytes were sent.
-    pub fn is_pre_connect(&self) -> bool {
+    /// Returns `true` if this is a SQL server error (remaining `1000..=1999`).
+    pub fn is_sql(&self) -> bool {
+        self.as_server().is_some_and(ServerError::is_sql)
+    }
+
+    /// Returns `true` if this is a general CoordinatorDB server error (`ServerErrorKind::Coordinator`).
+    pub fn is_coordinator(&self) -> bool {
+        self.as_server().is_some_and(ServerError::is_coordinator)
+    }
+
+    /// Returns `true` if this is a transport/connection or timeout error.
+    pub fn is_connection(&self) -> bool {
+        matches!(self, Self::Connection { .. } | Self::Timeout(_))
+    }
+
+    /// Returns `true` if this is a client-side lifecycle, config, or cursor contract error.
+    pub fn is_client(&self) -> bool {
+        matches!(
+            self,
+            Self::InvalidConfig(_)
+                | Self::Protocol(_)
+                | Self::Decode(_)
+                | Self::NoRows
+                | Self::TooManyRows
+                | Self::Closed
+                | Self::SessionBusy
+                | Self::SessionClosed
+                | Self::TxDone
+                | Self::UnsupportedIsolation(_)
+                | Self::InvalidSavepoint(_)
+        )
+    }
+
+    /// Returns `true` if this is [`Error::NoRows`].
+    pub fn is_no_rows(&self) -> bool {
+        matches!(self, Self::NoRows)
+    }
+
+    /// Returns `true` if this is [`Error::TooManyRows`].
+    pub fn is_too_many_rows(&self) -> bool {
+        matches!(self, Self::TooManyRows)
+    }
+
+    /// Returns `true` ONLY when a transport dial/connect failure occurred strictly before any bytes were sent.
+    pub fn is_dial_failed(&self) -> bool {
         matches!(
             self,
             Self::Connection {
-                pre_connect: true,
+                dial_failed: true,
                 ..
             }
+        )
+    }
+
+    /// Alias for [`Error::is_dial_failed`].
+    pub fn is_pre_connect(&self) -> bool {
+        self.is_dial_failed()
+    }
+
+    /// Returns `true` if this error represents a timeout (`Error::Timeout` or `Error::Connection { timed_out: true, .. }`).
+    pub fn is_timed_out(&self) -> bool {
+        matches!(
+            self,
+            Self::Timeout(_)
+                | Self::Connection {
+                    timed_out: true,
+                    ..
+                }
         )
     }
 }
@@ -864,10 +1101,17 @@ impl fmt::Display for Error {
         match self {
             Self::Server(s) => write!(f, "{s}"),
             Self::InvalidConfig(m) => write!(f, "coordinatordb: invalid config: {m}"),
-            Self::Connection { message, .. } => write!(f, "coordinatordb: connection error: {message}"),
+            Self::Connection { message, .. } => {
+                write!(f, "coordinatordb: connection error: {message}")
+            }
             Self::Timeout(m) => write!(f, "coordinatordb: timeout: {m}"),
             Self::Protocol(m) => write!(f, "coordinatordb: protocol error: {m}"),
             Self::Decode(m) => write!(f, "coordinatordb: decode error: {m}"),
+            Self::NoRows => write!(f, "coordinatordb: query returned no rows"),
+            Self::TooManyRows => {
+                write!(f, "coordinatordb: query returned more than one row")
+            }
+            Self::Closed => write!(f, "coordinatordb: client is closed"),
             Self::SessionBusy => write!(
                 f,
                 "coordinatordb: session busy (close active streaming rows/export before starting another request)"

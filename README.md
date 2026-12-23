@@ -16,17 +16,17 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Elastic%202.0-0A66C2?style=flat-square" alt="Elastic License 2.0"></a>
 </p>
 
-The async Rust client (`coordinatordb`) for CoordinatorDB. It is built on `tokio`, `hyper` 1.x, and `rustls` (TLS 1.2+) with `#![forbid(unsafe_code)]` and connects over CoordinatorDB's [HTTP SQL API](https://coordinatordb.com/docs/server/http-api).
+The official async Rust client (`coordinatordb`) for CoordinatorDB implementing **Client Contract v2.0** (Immutable Scoped Client & Short Methods). Built on `tokio`, `hyper` 1.x, and `rustls` (TLS 1.2+) with `#![forbid(unsafe_code)]` over CoordinatorDB's [HTTP SQL API](https://coordinatordb.com/docs/server/http-api).
 
 ## Features
 
-- **HTTP/1.1 + Rustls transport**: persistent keep-alive pooling, redirects disabled, TLS 1.2+ with custom PEM CA bundles and mTLS, and end-to-end deadlines across headers and response bodies.
-- **Typed API**: `Options`, `Auth`, `TlsConfig`, `RetryPolicy`, `QueryOptions`, `BatchOptions`, `SessionOptions`, `TxOptions`, all 22 `Format` variants, all 145 `ErrorCode` constants, and `Row::get<T>` / `Row::get_by_name<T>` via `FromValue`.
-- **O(1)-memory streaming**: byte-accurate TSV row streaming (`Rows`), chunked streaming `Batch` (`Format::SqlValues` default + `Format::Tsv`) to avoid `TOO_MANY_PARTS` on `MergeColumns` tables, and `export_stream` / `export_bytes` / `insert_stream` across all 22 formats.
-- **Stateful HTTP sessions and MVCC transactions**: `new_session`, `begin_tx`, and `tx` with `REPEATABLE READ` Snapshot Isolation, read-your-own-writes, savepoints, `BEGIN READ ONLY`, automatic `max_retries` on `TRANSACTION_CONFLICT`, `USE <db>`, temporary tables, `PREPARE`/`EXECUTE`, and active stream guards (`Error::SessionBusy`).
-- **Exact type handling**: fixed-point `Decimal` (including `Decimal(38, 10)`), `i128`/`u128`/`Value::BigInt` (`Int128`–`UInt256`), `u64`, `Uuid`, `CoordinatorDate` (including negative years), signed `CoordinatorTime` (`-999:59:59`..`+999:59:59`), `CoordinatorDateTime`, `Array(T)`, `Map(K, V)`, `Tuple(...)`, `Nested(...)`, `QBit`, `JSON`, `NaN`/`±Inf`, and lossless binary `Vec<u8>` via `raw_strings(true)` / `get_raw_bytes`.
-- **Cluster failover**: comma-separated DSN hosts (`coordinatordb://node1:24702,node2:24702/db`) or `Options.addrs` with pre-connect vs post-connect write safety and sticky session pinning.
-- **Pluggable transport and shared contract**: wrap `HttpTransport` via `Client::with_transport` for tracing, metrics, retries (`RetryTransport`), or testing. The language-neutral specification lives in [`spec/CLIENT_CONTRACT.md`](spec/CLIENT_CONTRACT.md).
+- **Immutable Scoped Client (`with_*`)**: connect in one line via `Client::connect(dsn)` (or `Client::from_options` / `Client::with_transport`) and derive lightweight scoped clones (`with_database`, `with_read_only`, `with_timeout`, `with_headers`, `with_header`, `with_hook`, `with_raw_strings`) sharing a single HTTP/1.1 connection pool with non-owning `close()`.
+- **Unified 5-Operation `Executor` Trait**: `Client`, `Session`, and `Tx` implement the exact same 5 operations directly — `query`, `exec`, `insert`, `batch`, and `export` (plus `*_with` overrides) — so repository code accepts `&impl Executor` or `&dyn Executor` transparently.
+- **O(1)-Memory Streaming**: lazy `QueryResult` (`next_row`, `all`, `one`, `first`, `scalar<T>`, `column<T>`), chunked streaming `Batch` (`Format::SqlValues` default + `Format::Tsv`), row/byte/file `insert`, and streaming `export` (`into_stream`, `bytes`, `save_to`, `write_to`) across all 23 `Format` variants.
+- **Stateful HTTP Sessions & MVCC Transactions**: scoped `db.session(...)` and `db.transaction(...)`, manual `db.open_session(...)` and `db.begin_transaction(...)`, scoped `tx.with_savepoint(...)` (plus `savepoint` / `rollback_to` / `release_savepoint`), `REPEATABLE READ` Snapshot Isolation, automatic conflict retries on `TRANSACTION_CONFLICT`, typed session helpers (`use_database`, `set`, `prepare`, `execute_prepared`, `deallocate`), and active stream guards (`Error::SessionBusy`).
+- **Typed Error Classification**: deterministic `ServerErrorKind` (`Authentication`, `Permission`, `TransactionConflict`, `ConstraintViolation`, `RateLimit`, `ClusterFailover`, `Sql`, `Coordinator`), ergonomic helpers (`is_authentication`, `is_permission`, `is_transaction_conflict`, `is_constraint_violation`, `is_rate_limit`, `is_cluster_failover`, `is_sql`), `Error::Connection { dial_failed, timed_out, .. }`, and all 147 canonical `ErrorCode` constants.
+- **Observability & Extensibility**: lifecycle `Hooks` (`on_before_request`, `on_after_response`, `on_error`) with automatic `Authorization` redaction and panic isolation, plus pluggable `Transport` middleware via `Client::with_transport`.
+- **Exact Type Handling & Cluster Failover**: fixed-point `Decimal`, `i128`/`u128`/`Value::BigInt` (`Int128`–`UInt256`), `u64`, `Uuid`, `CoordinatorDate`, signed `CoordinatorTime`, `CoordinatorDateTime`, composites (`Array`, `Map`, `Tuple`, `Nested`, `QBit`), `JSON`, `NaN`/`±Inf`, lossless binary `Vec<u8>` via `with_raw_strings(true)`, and multi-endpoint cluster failover with pre-connect vs post-connect write safety.
 
 ---
 
@@ -51,170 +51,246 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```rust
 use std::time::Duration;
 
-use coordinatordb::{Auth, BatchOptions, Client, Decimal, Options, QueryOptions, Value};
+use coordinatordb::{
+    BatchOptions, Client, Decimal, Format, RequestOptions, SessionOptions, TxOptions, Value,
+};
 
 #[tokio::main]
 async fn main() -> coordinatordb::Result<()> {
-    let mut opts = Options::new("127.0.0.1:24702");
-    opts.database = "default".to_string();
-    opts.auth = Auth::new("analyst", "secret");
-    opts.connect_timeout = Duration::from_secs(5);
-    opts.query_timeout = Some(Duration::from_secs(30));
+    let db = Client::connect("coordinatordb://analyst:secret@127.0.0.1:24702/app")?;
 
-    let client = Client::open(opts)?;
-    let ping = client.ping().await?;
+    let ping = db.ping().await?;
     println!("Connected to {} ({} in {:?})", ping.endpoint, ping.message, ping.latency);
+    println!("CoordinatorDB {}", db.version().await?);
 
-    client
-        .exec(
-            "CREATE TABLE IF NOT EXISTS events (
-                id UInt64,
-                kind String,
-                amount Decimal(12, 2)
-            ) ORDER BY (kind, id)",
-        )
-        .await?;
+    // Immutable scoped clone sharing the same connection pool
+    let analytics = db
+        .with_database("analytics")
+        .with_read_only(true)
+        .with_timeout(Duration::from_secs(5));
+
+    db.exec(
+        "CREATE TABLE IF NOT EXISTS events (
+            id UInt64,
+            kind String,
+            amount Decimal(12, 2)
+        ) ORDER BY (kind, id)",
+    )
+    .await?;
+
+    // Direct row insert
+    db.insert(
+        "events",
+        vec![vec![
+            Value::Uint(1),
+            Value::from("buy"),
+            Value::Decimal(Decimal::parse("19.99")?),
+        ]],
+    )
+    .await?;
 
     // Stream 10,000 rows in O(1) memory
-    let mut batch = client.prepare_batch(
-        "INSERT INTO events (id, kind, amount)",
-        BatchOptions {
-            batch_size: 5_000,
-            ..BatchOptions::default()
-        },
-    )?;
-    for i in 1u64..=10_000 {
+    let mut batch = db.batch("events", BatchOptions::default().with_columns(["id", "kind", "amount"]))?;
+    for i in 2u64..=10_000 {
         batch
             .append(&[
                 Value::Uint(i),
-                Value::from("purchase"),
+                Value::from("buy"),
                 Value::Decimal(Decimal::parse("19.99")?),
             ])
             .await?;
     }
-    batch.send().await?;
+    let inserted = batch.send().await?;
+    println!("Inserted {} rows in {} batches", inserted.rows_sent, inserted.batches);
 
-    // Query with HTTP bind parameters and read-only enforcement
-    let mut rows = client
+    // Query with a scoped read-only clone (no RequestOptions needed for simple queries)
+    let count: u64 = analytics
+        .with_database("app")
+        .query("SELECT count() FROM events")
+        .await?
+        .scalar()
+        .await?;
+    println!("Total events: {count}");
+
+    // Parameterized query + lazy streaming iteration
+    let mut rows = db
+        .with_read_only(true)
         .query_with(
-            "SELECT kind, count() AS rows, sum(amount) AS total
+            "SELECT kind, count() AS n, sum(amount) AS total
              FROM events
-             WHERE amount >= {min:Decimal(12, 2)}
-             GROUP BY kind
-             ORDER BY kind",
-            QueryOptions::default()
-                .with_param("min", Decimal::parse("10.00")?)
-                .read_only(true),
+             WHERE kind = {kind:String}
+             GROUP BY kind",
+            RequestOptions::default().with_param("kind", "buy"),
+        )
+        .await?;
+    while let Some(row) = rows.next_row().await? {
+        let kind: String = row.get_by_name("kind")?;
+        let n: u64 = row.get_by_name("n")?;
+        let total: Decimal = row.get_by_name("total")?;
+        println!("{kind}: {n} rows, total={total}");
+    }
+
+    // Stream any of the 23 output formats directly to disk
+    let bytes_written = db
+        .with_read_only(true)
+        .export("SELECT id, kind, amount FROM events ORDER BY id", Format::Parquet)
+        .await?
+        .save_to("events.parquet")
+        .await?;
+    println!("Exported {bytes_written} bytes to events.parquet");
+
+    // Scoped MVCC transaction with savepoint and conflict retries
+    db.transaction(TxOptions::default().with_max_retries(3), |tx| async move {
+        tx.insert(
+            "events",
+            vec![vec![
+                Value::Uint(10_001),
+                Value::from("refund"),
+                Value::Decimal(Decimal::parse("-19.99")?),
+            ]],
         )
         .await?;
 
-    while let Some(row) = rows.next_row().await? {
-        let kind: String = row.get_by_name("kind")?;
-        let count: u64 = row.get_by_name("rows")?;
-        let total: Decimal = row.get_by_name("total")?;
-        println!("{kind}: {count} rows, total={total}");
-    }
+        tx.with_savepoint("sp1", |tx| async move {
+            let n: u64 = tx.query("SELECT count() FROM events").await?.scalar().await?;
+            println!("Rows visible inside tx: {n}");
+            Ok(())
+        })
+        .await
+    })
+    .await?;
 
-    client.close().await?;
+    // Scoped stateful session (always closes session_close=1 on exit)
+    db.session(SessionOptions::default(), |sess| async move {
+        sess.exec("CREATE TEMPORARY TABLE scratch (id UInt64)").await?;
+        sess.prepare("get_id", "SELECT id FROM scratch WHERE id = $1").await?;
+        let ids: Vec<u64> = sess
+            .execute_prepared("get_id", &[Value::Uint(1)])
+            .await?
+            .column(0)
+            .await?;
+        sess.deallocate("get_id").await?;
+        Ok(ids)
+    })
+    .await?;
+
+    // Closing a scoped clone never tears down the root client's connection pool
+    analytics.close().await?;
+    db.close().await?;
     Ok(())
 }
 ```
 
 ---
 
-## Export and Import
+## Unified `Executor` Trait (`Client`, `Session`, `Tx`)
+
+`Client`, `Session`, and `Tx` all implement the exact same 5-operation `Executor` trait (`query`, `exec`, `insert`, `batch`, `export`):
 
 ```rust
-use coordinatordb::{Format, QueryOptions};
+use coordinatordb::{Executor, RequestOptions, Result};
 
-// Export as an O(1)-memory byte stream or Vec<u8>
-let mut stream = client
-    .export_stream(
-        "SELECT * FROM events ORDER BY id",
-        Format::Parquet,
-        QueryOptions::default().read_only(true),
-    )
-    .await?;
-while let Some(chunk) = stream.next_chunk().await? {
-    let _ = chunk;
+async fn find_user_name(db: &dyn Executor, id: u64) -> Result<Option<String>> {
+    let row = db
+        .query_with(
+            "SELECT name FROM users WHERE id = {id:UInt64}",
+            RequestOptions::default().with_param("id", id),
+        )
+        .await?
+        .first()
+        .await?;
+    row.map(|r| r.get_by_name::<String>("name")).transpose()
 }
+```
 
-let parquet_bytes = client
-    .export_bytes(
-        "SELECT * FROM events ORDER BY id",
-        Format::Parquet,
-        QueryOptions::default().read_only(true),
-    )
-    .await?;
+Pass `&client`, `&session`, or `&tx` interchangeably with zero wrappers.
 
-// Stream a ByteStream directly into a table
-client
-    .insert_stream(
-        "INSERT INTO events",
-        Format::JsonLines,
-        jsonl_byte_stream,
-        QueryOptions::default(),
-    )
+### Lossless Binary Strings (`with_raw_strings`)
+
+Use `with_raw_strings(true)` to decode `String` and `FixedString(N)` columns (including inside `Array`/`Map`/`Tuple`) as lossless raw `Vec<u8>` bytes without passing `RequestOptions`:
+
+```rust
+let raw = db.with_raw_strings(true);
+let bytes: Vec<u8> = raw.query("SELECT payload FROM blobs WHERE id = 1").await?.scalar().await?;
+```
+
+### Streaming File Import & Export
+
+```rust
+use coordinatordb::{Format, InsertData, InsertOptions};
+
+// Stream local Parquet file in O(1) memory
+db.insert_with(
+    "events",
+    InsertData::from_file("events.parquet").await?,
+    InsertOptions::default().with_format(Format::Parquet),
+)
+.await?;
+
+// Stream query output to a file, writer, bytes, or ByteStream
+db.export("SELECT * FROM events ORDER BY id", Format::Parquet)
+    .await?
+    .save_to("backup.parquet")
     .await?;
 ```
 
-## Sessions and Transactions
+---
+
+## API Overview
+
+| Type | Methods |
+| --- | --- |
+| `Client` | `connect(dsn)`, `from_options(opts)`, `with_transport(opts, transport)`, `ping()`, `version()`, `close()`, `is_closed()`, `config()`, `transport()` |
+| `Client` scoped clones | `with_database(db)`, `with_read_only(bool)`, `with_timeout(dur)`, `with_headers(iter)`, `with_header(k, v)`, `with_hook(hooks)`, `with_raw_strings(bool)` |
+| `Executor` (`Client`, `Session`, `Tx`) | `query` / `query_with`, `exec` / `exec_with`, `insert` / `insert_with`, `batch`, `export` / `export_with` |
+| `Client` sessions & transactions | `session(opts, fn)`, `open_session(opts)`, `transaction(opts, fn)`, `begin_transaction(opts)` |
+| `Session` | `Executor` + `transaction(opts, fn)`, `begin_transaction(opts)`, `use_database(db)`, `set(k, v)`, `prepare(name, sql)`, `execute_prepared(name, args)`, `deallocate(name)`, `id()`, `in_transaction()`, `is_closed()`, `close()` |
+| `Tx` | `Executor` + `savepoint(name)`, `with_savepoint(name, fn)`, `rollback_to(name)`, `release_savepoint(name)`, `commit()`, `rollback()`, `session_id()`, `in_transaction()` |
+| `QueryResult` | `next_row()`, `all()`, `one()`, `first()`, `scalar<T>()`, `column<T>(col)`, `columns()`, `column_types()`, `meta()`, `close()` |
+
+---
+
+## Lifecycle Observability Hooks
 
 ```rust
-use coordinatordb::{Decimal, QueryOptions, SessionOptions, TxOptions, Value};
+use coordinatordb::{Client, Hooks};
 
-// Interactive MVCC transaction with savepoints and conflict retries
-client
-    .tx(
-        TxOptions {
-            max_retries: 3,
-            ..TxOptions::default()
-        },
-        |tx| async move {
-            tx.exec_with(
-                "INSERT INTO events VALUES (?, ?, ?)",
-                QueryOptions::default().with_args([
-                    Value::Uint(1),
-                    Value::from("purchase"),
-                    Value::Decimal(Decimal::parse("49.50")?),
-                ]),
-            )
-            .await?;
-            let cnt: u64 = tx.query_scalar("SELECT count() FROM events").await?;
-            tx.savepoint("sp1").await?;
-            tx.exec_with(
-                "INSERT INTO audit_log VALUES (?, ?)",
-                QueryOptions::default().with_args([Value::Uint(cnt), Value::from("created")]),
-            )
-            .await?;
-            tx.release_savepoint("sp1").await
-        },
-    )
-    .await?;
-
-// Stateful session for USE <db>, TEMP TABLE, SET, and PREPARE / EXECUTE
-let sess = client.new_session(SessionOptions {
-    timeout_secs: Some(60),
-    ..SessionOptions::default()
-})?;
-sess.exec("USE analytics").await?;
-sess.exec("CREATE TEMPORARY TABLE scratch (id UInt64)").await?;
-sess.close().await?;
+let db = Client::connect("coordinatordb://127.0.0.1:24702/default")?.with_hook(
+    Hooks::new()
+        .on_after_response(|ev| {
+            println!("{} {} -> {} ({:?})", ev.method, ev.endpoint, ev.http_status, ev.duration);
+        })
+        .on_error(|ev| {
+            eprintln!("{} {} failed: {}", ev.method, ev.endpoint, ev.error);
+        }),
+);
 ```
 
-## Error Handling
+`Authorization` and `Proxy-Authorization` headers are automatically redacted before exposure to hooks, and hook panics are isolated so connection and session cleanup never breaks.
+
+---
+
+## Typed Error Handling
 
 ```rust
-use coordinatordb::ErrorCode;
+use coordinatordb::{ErrorCode, ServerErrorKind};
 
-if let Err(err) = client.exec("SELECT * FROM missing_table").await {
-    if err.is_code(ErrorCode::TOO_MANY_PARTS) {
-        // Match numeric error codes directly
+if let Err(err) = db.exec("SELECT * FROM missing_table").await {
+    if err.is_authentication() {
+        eprintln!("Invalid credentials");
+    } else if err.is_permission() {
+        eprintln!("Access denied / read-only");
+    } else if err.is_transaction_conflict() {
+        eprintln!("MVCC write conflict — retry transaction");
+    } else if err.is_rate_limit() {
+        eprintln!("Rate or resource limit exceeded");
+    } else if err.is_code(ErrorCode::UNKNOWN_TABLE) {
+        eprintln!("Table does not exist");
     }
+
     if let Some(srv) = err.as_server() {
-        if srv.is_retryable() {
-            eprintln!("retryable error [{} {}]: {}", srv.code.code(), srv.name, srv.message);
-        }
+        eprintln!("kind={} code={} http={}", srv.kind(), srv.code, srv.http_status);
+        assert_eq!(srv.kind(), ServerErrorKind::Sql);
     }
 }
 ```
@@ -245,36 +321,13 @@ coordinatordb+https://...
 | `query_timeout` | `query_timeout`, `socket_timeout` | `None` *(unlimited)* | Default per-query end-to-end timeout (ms or duration such as `1m30s`). |
 | `session_timeout_secs` | `session_timeout` | `60` (`60s`) | Idle timeout for stateful HTTP sessions (seconds or duration such as `2m`). |
 | `read_only` | `read_only` | `false` | Send queries via HTTP `GET` (`403 READ_ONLY` on writes) and `BEGIN READ ONLY`. |
+| `raw_strings` | — | `false` | Decode `String`/`FixedString` columns as lossless raw `Value::Bytes`. |
 | `path_prefix` | `path_prefix` | *(empty)* | Reverse-proxy URL prefix (for example `/coordinatordb`). |
 | `client_name` | `client_name` | `coordinatordb-rs/<version>` | `User-Agent` recorded in `system.client_connections`. |
 | `headers` | `header.<name>` | *(none)* | Extra static HTTP headers sent on every request. |
 | `retry` | — | *(disabled)* | Optional `RetryPolicy` for safe read-only `GET` queries and `ping()`. |
+| `hooks` | — | *(empty)* | Lifecycle observability `Hooks` (`on_before_request`, `on_after_response`, `on_error`). |
 | `Client::with_transport` | — | HTTP/1.1 + Rustls | Custom or wrapped `Transport` (wrap `HttpTransport::new(&opts)`). |
-
----
-
-## Type Mapping
-
-| CoordinatorDB Type | Rust Type |
-| --- | --- |
-| `Bool` | `bool` |
-| `Int8`, `Int16`, `Int32`, `Int64` | `i32` / `i64` (`Value::Int`) |
-| `UInt8`, `UInt16`, `UInt32`, `UInt64` | `u64` (`Value::Uint`) |
-| `Int128`, `UInt128` | `i128` / `u128` (`Value::Int128` / `Value::Uint128`) |
-| `Int256`, `UInt256` | `Value::BigInt(String)` |
-| `Float16`, `BFloat16`, `Float32`, `Float64` | `f32` / `f64` (preserves `NaN`, `±Inf`) |
-| `Decimal(P, S)` | `Decimal` |
-| `String`, `FixedString(N)` | `String` or `Vec<u8>` (lossless binary bytes) |
-| `Nullable(T)` | `Option<T>` |
-| `Date`, `Date32` | `CoordinatorDate` |
-| `Time`, `Time64(S)` | `CoordinatorTime` (`-999:59:59`..`+999:59:59`) |
-| `DateTime`, `DateTime64(P[, tz])` | `CoordinatorDateTime` |
-| `UUID` | `Uuid` or `String` |
-| `IPv4`, `IPv6`, `Enum8`, `Enum16` | `String` |
-| `Array(T)`, `QBit(E, D)` | `Value::Array(Vec<Value>)` |
-| `Map(K, V)` | `Value::Map(Vec<(Value, Value)>)` |
-| `Tuple(...)`, `Nested(...)` | `Value::Tuple(Vec<Value>)` / `Value::Array(...)` |
-| `JSON` | `Value::Json(String)` |
 
 ---
 
@@ -300,10 +353,5 @@ COORDINATORDB_BINARY=/path/to/coordinator-db cargo test --all-targets
 - **Database Repository**: [github.com/coordinatordb/coordinatordb](https://github.com/coordinatordb/coordinatordb)
 - **Documentation**: [coordinatordb.com/docs/clients/rust](https://coordinatordb.com/docs/clients/rust)
 - **HTTP SQL API**: [coordinatordb.com/docs/server/http-api](https://coordinatordb.com/docs/server/http-api)
-- **Go Client**: [github.com/coordinatordb/coordinatordb-go](https://github.com/coordinatordb/coordinatordb-go)
-- **JavaScript / TypeScript Client**: [github.com/coordinatordb/coordinatordb-js](https://github.com/coordinatordb/coordinatordb-js)
-- **JDBC Driver**: [github.com/coordinatordb/coordinatordb-jdbc](https://github.com/coordinatordb/coordinatordb-jdbc)
-- **Helm Charts**: [github.com/coordinatordb/coordinatordb-helm](https://github.com/coordinatordb/coordinatordb-helm)
-- **Homebrew Tap**: [github.com/coordinatordb/homebrew-tap](https://github.com/coordinatordb/homebrew-tap)
-- **Agent Skills**: [github.com/coordinatordb/agent-skills](https://github.com/coordinatordb/agent-skills)
+- **Contract Spec**: [`spec/CLIENT_CONTRACT.md`](spec/CLIENT_CONTRACT.md)
 - **License**: [Elastic License 2.0 (ELv2)](LICENSE)

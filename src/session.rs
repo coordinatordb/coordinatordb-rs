@@ -1,33 +1,41 @@
-//! Stateful HTTP sessions (`Session`) with UUIDv4 `session_id`, `session_check=1`,
+//! Stateful HTTP sessions ([`Session`]) with UUIDv4 `session_id`, `session_check=1`,
 //! `X-CoordinatorDB-In-Transaction` tracking, active streaming guard (`Error::SessionBusy`),
-//! cancellation-safe resource guards, and safe stream teardown before `session_close=1`.
+//! cancellation-safe resource guards, safe stream teardown before `session_close=1`,
+//! unified [`crate::Executor`] operations (`query`, `exec`, `insert`, `batch`, `export`),
+//! nested transactions (`transaction`, `begin_transaction`), and typed session-state helpers
+//! (`use_database`, `set`, `prepare`, `execute_prepared`, `deallocate`).
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_core::Stream;
 
 use crate::batch::{Batch, BatchAbortSlot};
 use crate::error::{Error, Result};
+use crate::executor::{build_table_insert_sql, bytes_to_byte_stream};
 use crate::format::Format;
 use crate::options::{
-    merge_headers_case_insensitive, BatchOptions, QueryOptions, SessionOptions, TxOptions,
+    merge_headers_case_insensitive, BatchOptions, InsertData, InsertOptions, RequestOptions,
+    SessionOptions, TxOptions,
 };
 use crate::rows::{
-    drain_stream_checked, ExportStream, FromValue, HookGuard, OnCloseHook, Row, Rows,
+    drain_stream_checked, ExecResult, ExportResult, HookGuard, InsertResult, OnCloseHook,
+    QueryResult,
 };
 use crate::sql::{
-    bind_positional_args, format_http_param, normalize_batch_insert_sql, parse_use_database,
-    prepare_for_format, prepare_for_tsv_with_types, quote_identifier,
+    bind_positional_args, format_http_param, format_sql_literal, normalize_batch_insert_sql,
+    parse_use_database, prepare_for_format, prepare_for_tsv_with_types, quote_identifier,
 };
-use crate::transport::{InsertRequest, SessionParams, Transport, TransportRequest};
+use crate::transport::{InsertRequest, ResponseMeta, SessionParams, Transport, TransportRequest};
 use crate::tsv::ByteStream;
-use crate::tx::Tx;
-use crate::types::Uuid;
+use crate::tx::{run_tx_on_session, Tx};
+use crate::types::{Uuid, Value};
 
 #[derive(Default)]
 struct AbortableStreamState {
@@ -112,6 +120,8 @@ struct SessionInner {
     session_id: String,
     timeout_secs: u64,
     default_read_only: bool,
+    default_raw_strings: bool,
+    default_query_timeout: Option<Duration>,
     session_headers: BTreeMap<String, String>,
     database: Mutex<String>,
     started: AtomicBool,
@@ -205,17 +215,26 @@ impl SessionInner {
 
 /// Stateful CoordinatorDB HTTP session (`USE`, `SET`, `CREATE TEMPORARY TABLE`, `PREPARE`/`EXECUTE`,
 /// and interactive MVCC transactions).
+///
+/// Implements [`crate::Executor`] (`query`, `exec`, `insert`, `batch`, `export`), plus nested
+/// transactions (`transaction`, `begin_transaction`) and typed session-state & lifecycle methods
+/// (`use_database`, `set`, `prepare`, `execute_prepared`, `deallocate`, `id`, `in_transaction`,
+/// `is_closed`, `close`).
 #[derive(Debug, Clone)]
 pub struct Session {
     inner: Arc<SessionInner>,
 }
 
 impl Session {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         transport: Arc<dyn Transport>,
         default_database: String,
         default_timeout_secs: u64,
         default_read_only: bool,
+        default_raw_strings: bool,
+        default_query_timeout: Option<Duration>,
+        base_headers: &BTreeMap<String, String>,
         opts: SessionOptions,
     ) -> Result<Self> {
         let timeout_secs = opts.timeout_secs.unwrap_or(default_timeout_secs);
@@ -225,13 +244,16 @@ impl Session {
             ));
         }
         let database = opts.database.unwrap_or(default_database);
+        let session_headers = merge_headers_case_insensitive([base_headers, &opts.headers]);
         Ok(Self {
             inner: Arc::new(SessionInner {
                 transport,
                 session_id: Uuid::new_v4().to_string(),
                 timeout_secs,
                 default_read_only,
-                session_headers: opts.headers,
+                default_raw_strings,
+                default_query_timeout,
+                session_headers,
                 database: Mutex::new(database),
                 started: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
@@ -241,8 +263,235 @@ impl Session {
         })
     }
 
+    // -------------------------------------------------------------------------
+    // Direct Execution Operations (`CLIENT_CONTRACT.md` §9.2, §9.5)
+    // -------------------------------------------------------------------------
+
+    /// Executes a result-producing SQL query on this session and returns a streaming [`QueryResult`].
+    pub async fn query(&self, sql: &str) -> Result<QueryResult> {
+        self.query_with(sql, RequestOptions::default()).await
+    }
+
+    /// Executes a result-producing SQL query with [`RequestOptions`] on this session.
+    pub async fn query_with(&self, sql: &str, opts: RequestOptions) -> Result<QueryResult> {
+        let start = Instant::now();
+        let (slot, guard) = self.inner.acquire_stream_slot()?;
+        let bound_sql = bind_positional_args(sql, &opts.args)?;
+        let prepared = prepare_for_tsv_with_types(&bound_sql);
+        let resp = self.send_execute(prepared, &opts, false).await?;
+        let meta = ResponseMeta {
+            endpoint: resp.endpoint,
+            duration: start.elapsed(),
+            http_status: resp.status,
+            in_transaction: resp.in_transaction,
+        };
+        let raw_strings = opts.raw_strings.unwrap_or(self.inner.default_raw_strings);
+        install_stream(&slot, resp.body);
+        let abortable: ByteStream = Box::pin(AbortableByteStream { slot });
+        QueryResult::from_stream(
+            abortable,
+            &resp.content_type,
+            meta,
+            raw_strings,
+            guard.disarm(),
+        )
+        .await
+    }
+
+    /// Executes a DDL/DML SQL statement on this session and drains the HTTP body.
+    pub async fn exec(&self, sql: &str) -> Result<ExecResult> {
+        self.exec_with(sql, RequestOptions::default()).await
+    }
+
+    /// Executes a DDL/DML SQL statement with [`RequestOptions`] on this session.
+    pub async fn exec_with(&self, sql: &str, opts: RequestOptions) -> Result<ExecResult> {
+        let start = Instant::now();
+        let (slot, _guard) = self.inner.acquire_stream_slot()?;
+        let bound_sql = bind_positional_args(sql, &opts.args)?;
+        let use_db = parse_use_database(&bound_sql);
+        let final_sql = match &use_db {
+            Some(db) => format!("USE {}", quote_identifier(db)),
+            None => bound_sql,
+        };
+        let resp = self.send_execute(final_sql, &opts, false).await?;
+        let status = resp.status;
+        let endpoint = resp.endpoint;
+        let in_transaction = resp.in_transaction;
+        install_stream(&slot, resp.body);
+        let abortable: ByteStream = Box::pin(AbortableByteStream { slot });
+        drain_stream_checked(abortable).await?;
+        if let Some(db) = use_db {
+            *self
+                .inner
+                .database
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = db;
+        }
+        Ok(ExecResult::from_meta(ResponseMeta {
+            endpoint,
+            duration: start.elapsed(),
+            http_status: status,
+            in_transaction,
+        }))
+    }
+
+    /// Inserts structured rows or raw formatted bytes/streams into `table` on this session.
+    pub async fn insert(&self, table: &str, data: impl Into<InsertData>) -> Result<InsertResult> {
+        self.insert_with(table, data, InsertOptions::default())
+            .await
+    }
+
+    /// Inserts structured rows or raw formatted bytes/streams into `table` with [`InsertOptions`].
+    pub async fn insert_with(
+        &self,
+        table: &str,
+        data: impl Into<InsertData>,
+        opts: InsertOptions,
+    ) -> Result<InsertResult> {
+        if self.inner.default_read_only || opts.read_only.unwrap_or(false) {
+            return Err(Error::InvalidConfig(
+                "cannot execute insert in read-only mode".to_string(),
+            ));
+        }
+
+        match data.into() {
+            InsertData::Rows(rows) => {
+                if rows.is_empty() {
+                    return Ok(InsertResult::new(0, 0, ResponseMeta::default()));
+                }
+                let batch_opts = BatchOptions {
+                    columns: opts.columns,
+                    format: opts.format.unwrap_or(Format::SqlValues),
+                    batch_size: opts.batch_size.unwrap_or(1000),
+                    database: opts.database,
+                    headers: opts.headers,
+                    timeout: opts.timeout,
+                };
+                let mut batch = self.open_batch(table, true, batch_opts)?;
+                for row in &rows {
+                    batch.append(row).await?;
+                }
+                batch.send().await
+            }
+            InsertData::NamedRows(rows) => {
+                if rows.is_empty() {
+                    return Ok(InsertResult::new(0, 0, ResponseMeta::default()));
+                }
+                let columns = if opts.columns.is_empty() {
+                    rows[0].keys().cloned().collect()
+                } else {
+                    opts.columns
+                };
+                let batch_opts = BatchOptions {
+                    columns,
+                    format: opts.format.unwrap_or(Format::SqlValues),
+                    batch_size: opts.batch_size.unwrap_or(1000),
+                    database: opts.database,
+                    headers: opts.headers,
+                    timeout: opts.timeout,
+                };
+                let mut batch = self.open_batch(table, true, batch_opts)?;
+                for row in &rows {
+                    batch.append_named(row).await?;
+                }
+                batch.send().await
+            }
+            InsertData::Bytes(bytes) => {
+                let format = opts.format.ok_or_else(|| {
+                    Error::InvalidConfig(
+                        "InsertOptions::format is required when inserting raw bytes".to_string(),
+                    )
+                })?;
+                self.insert_raw_stream(table, format, bytes_to_byte_stream(bytes), opts)
+                    .await
+            }
+            InsertData::Stream(stream) => {
+                let format = opts.format.ok_or_else(|| {
+                    Error::InvalidConfig(
+                        "InsertOptions::format is required when inserting a raw ByteStream"
+                            .to_string(),
+                    )
+                })?;
+                self.insert_raw_stream(table, format, stream, opts).await
+            }
+        }
+    }
+
+    /// Opens an O(1)-memory streaming [`Batch`] bound to this session.
+    pub fn batch(&self, target: &str, opts: BatchOptions) -> Result<Batch> {
+        self.open_batch(target, false, opts)
+    }
+
+    /// Executes `sql` in any supported CoordinatorDB output [`Format`] on this session.
+    pub async fn export(&self, sql: &str, format: Format) -> Result<ExportResult> {
+        self.export_with(sql, format, RequestOptions::default())
+            .await
+    }
+
+    /// Executes `sql` in any output [`Format`] with [`RequestOptions`] on this session.
+    pub async fn export_with(
+        &self,
+        sql: &str,
+        format: Format,
+        opts: RequestOptions,
+    ) -> Result<ExportResult> {
+        if !format.is_output() {
+            return Err(Error::InvalidConfig(format!(
+                "format {} is not an output format",
+                format.as_str()
+            )));
+        }
+        let start = Instant::now();
+        let (slot, guard) = self.inner.acquire_stream_slot()?;
+        let bound_sql = bind_positional_args(sql, &opts.args)?;
+        let prepared = prepare_for_format(&bound_sql, format);
+        let resp = self.send_execute(prepared, &opts, false).await?;
+        let meta = ResponseMeta {
+            endpoint: resp.endpoint,
+            duration: start.elapsed(),
+            http_status: resp.status,
+            in_transaction: resp.in_transaction,
+        };
+        install_stream(&slot, resp.body);
+        let abortable: ByteStream = Box::pin(AbortableByteStream { slot });
+        Ok(ExportResult::new(
+            abortable,
+            resp.content_type,
+            meta,
+            guard.disarm(),
+        ))
+    }
+
+    // -------------------------------------------------------------------------
+    // Transactions on Session (`CLIENT_CONTRACT.md` §9.5)
+    // -------------------------------------------------------------------------
+
+    /// Opens a manual interactive MVCC [`Tx`] borrowing this session (does NOT close the session on commit/rollback).
+    pub async fn begin_transaction(&self, mut opts: TxOptions) -> Result<Tx> {
+        if self.inner.default_read_only {
+            opts.read_only = true;
+        }
+        Tx::begin(self.clone(), false, opts).await
+    }
+
+    /// Runs an interactive MVCC transaction closure borrowing this session (does NOT close the session on exit).
+    pub async fn transaction<F, Fut, T>(&self, mut opts: TxOptions, f: F) -> Result<T>
+    where
+        F: FnMut(Tx) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        if self.inner.default_read_only {
+            opts.read_only = true;
+        }
+        run_tx_on_session(self.clone(), false, opts, f).await
+    }
+
+    // -------------------------------------------------------------------------
+    // Session State & Lifecycle Methods (`CLIENT_CONTRACT.md` §9.5)
+    // -------------------------------------------------------------------------
+
     /// Returns the server-side `session_id` (UUIDv4).
-    pub fn session_id(&self) -> &str {
+    pub fn id(&self) -> &str {
         &self.inner.session_id
     }
 
@@ -256,236 +505,69 @@ impl Session {
         self.inner.closed.load(Ordering::Acquire)
     }
 
-    /// Executes a SQL statement (DDL/DML/`USE`/`SET`/`BEGIN`/`COMMIT`) and verifies the full response body.
-    pub async fn exec(&self, sql: &str) -> Result<()> {
-        self.exec_with(sql, QueryOptions::default()).await
-    }
-
-    /// Executes a SQL statement with [`QueryOptions`], propagating any mid-stream HTTP body errors (`H-1`).
-    pub async fn exec_with(&self, sql: &str, opts: QueryOptions) -> Result<()> {
-        let (slot, _guard) = self.inner.acquire_stream_slot()?;
-        let bound_sql = bind_positional_args(sql, &opts.args)?;
-        let use_db = parse_use_database(&bound_sql);
-        let final_sql = match &use_db {
-            Some(db) => format!("USE {}", quote_identifier(db)),
-            None => bound_sql,
-        };
-        let resp = self.send_execute(final_sql, &opts, false).await?;
-        install_stream(&slot, resp.body);
-        let abortable: ByteStream = Box::pin(AbortableByteStream { slot });
-        let drain_res = drain_stream_checked(abortable).await;
-        if drain_res.is_ok() {
-            if let Some(db) = use_db {
-                *self
-                    .inner
-                    .database
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = db;
-            }
-        }
-        drain_res
-    }
-
-    /// Internal helper used by [`Tx`] for transaction control statements (`BEGIN [READ ONLY]`,
-    /// `COMMIT`, `ROLLBACK`, `SAVEPOINT`, etc.), which MUST always be sent via `POST` even on a
-    /// read-only session.
-    pub(crate) async fn exec_control(
-        &self,
-        sql: &str,
-        headers: &BTreeMap<String, String>,
-    ) -> Result<()> {
-        let (slot, _guard) = self.inner.acquire_stream_slot()?;
-        let opts = QueryOptions {
-            headers: headers.clone(),
-            ..QueryOptions::default()
-        };
-        let resp = self.send_execute(sql.to_string(), &opts, true).await?;
-        install_stream(&slot, resp.body);
-        let abortable: ByteStream = Box::pin(AbortableByteStream { slot });
-        drain_stream_checked(abortable).await
-    }
-
-    /// Executes a query and returns an O(1)-memory streaming [`Rows`] cursor.
-    pub async fn query(&self, sql: &str) -> Result<Rows> {
-        self.query_with(sql, QueryOptions::default()).await
-    }
-
-    /// Executes a query with [`QueryOptions`] and returns a streaming [`Rows`] cursor.
-    pub async fn query_with(&self, sql: &str, opts: QueryOptions) -> Result<Rows> {
-        let (slot, guard) = self.inner.acquire_stream_slot()?;
-        let bound_sql = bind_positional_args(sql, &opts.args)?;
-        let prepared = prepare_for_tsv_with_types(&bound_sql);
-        let resp = self.send_execute(prepared, &opts, false).await?;
-        install_stream(&slot, resp.body);
-        let abortable: ByteStream = Box::pin(AbortableByteStream { slot });
-        Rows::from_stream(
-            abortable,
-            &resp.content_type,
-            opts.raw_strings,
-            guard.disarm(),
-        )
-        .await
-    }
-
-    /// Executes a query and collects all rows into memory.
-    pub async fn query_all(&self, sql: &str) -> Result<Vec<Row>> {
-        self.query_all_with(sql, QueryOptions::default()).await
-    }
-
-    /// Executes a query with [`QueryOptions`] and collects all rows.
-    pub async fn query_all_with(&self, sql: &str, opts: QueryOptions) -> Result<Vec<Row>> {
-        let rows = self.query_with(sql, opts).await?;
-        rows.collect_all().await
-    }
-
-    /// Executes a query and extracts the first column of the first row.
-    pub async fn query_scalar<T: FromValue>(&self, sql: &str) -> Result<T> {
-        self.query_scalar_with(sql, QueryOptions::default()).await
-    }
-
-    /// Executes a query with [`QueryOptions`] and extracts the first column of the first row.
-    pub async fn query_scalar_with<T: FromValue>(
-        &self,
-        sql: &str,
-        opts: QueryOptions,
-    ) -> Result<T> {
-        let mut rows = self.query_with(sql, opts).await?;
-        let first = rows.next_row().await?;
-        rows.close().await;
-        match first {
-            Some(row) => row.get::<T>(0),
-            None => Err(Error::Decode("query returned no rows".to_string())),
-        }
-    }
-
-    /// Exports query results in any of the 22 CoordinatorDB output formats as a streaming [`ExportStream`].
-    pub async fn export_stream(
-        &self,
-        sql: &str,
-        format: Format,
-        opts: QueryOptions,
-    ) -> Result<ExportStream> {
-        if !format.is_output() {
-            return Err(Error::InvalidConfig(format!(
-                "format {} is not an output format",
-                format.as_str()
-            )));
-        }
-        let (slot, guard) = self.inner.acquire_stream_slot()?;
-        let bound_sql = bind_positional_args(sql, &opts.args)?;
-        let prepared = prepare_for_format(&bound_sql, format);
-        let resp = self.send_execute(prepared, &opts, false).await?;
-        install_stream(&slot, resp.body);
-        let abortable: ByteStream = Box::pin(AbortableByteStream { slot });
-        Ok(ExportStream::new(
-            abortable,
-            resp.content_type,
-            guard.disarm(),
-        ))
-    }
-
-    /// Streams raw bytes into `INSERT ... FORMAT <format>` within this session.
-    pub async fn insert_stream(
-        &self,
-        insert_sql: &str,
-        format: Format,
-        body: ByteStream,
-        opts: QueryOptions,
-    ) -> Result<()> {
-        if self.inner.default_read_only || opts.read_only.unwrap_or(false) {
+    /// Switches the session's active database (`USE <quoted_db>`) (`CLIENT_CONTRACT.md` §9.5).
+    pub async fn use_database(&self, db: &str) -> Result<ExecResult> {
+        if db.trim().is_empty() {
             return Err(Error::InvalidConfig(
-                "cannot execute insert_stream in read-only mode".to_string(),
+                "database name cannot be empty".to_string(),
             ));
         }
-        let (_slot, _guard) = self.inner.acquire_stream_slot()?;
-        let query = normalize_batch_insert_sql(insert_sql, format)?;
-        let encoded_params = encode_params(&opts.params)?;
-        let headers = merge_headers_case_insensitive([&self.inner.session_headers, &opts.headers]);
-        let db = opts.database.unwrap_or_else(|| {
-            self.inner
-                .database
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-        });
-        let req = InsertRequest {
-            database: db,
-            query,
-            params: encoded_params,
-            session: Some(self.inner.session_params()),
-            timeout: opts.timeout,
-            headers,
-            body,
-        };
-        let res = self.inner.transport.insert(req).await;
-        match res {
-            Ok(in_tx) => {
-                self.inner.update_state(in_tx, true);
-                Ok(())
-            }
-            Err(err) => {
-                if let Some(s) = err.as_server() {
-                    self.inner.update_state(s.in_transaction, false);
-                }
-                Err(err)
-            }
-        }
+        let sql = format!("USE {}", quote_identifier(db));
+        self.exec(&sql).await
     }
 
-    /// Creates a streaming [`Batch`] bound to this stateful session.
-    pub fn prepare_batch(&self, insert_sql: &str, opts: BatchOptions) -> Result<Batch> {
-        if self.inner.default_read_only {
+    /// Sets a session-scoped setting (`SET <quoted_setting> = <sql_literal>`) (`CLIENT_CONTRACT.md` §9.5).
+    pub async fn set(&self, setting: &str, value: impl Into<Value>) -> Result<ExecResult> {
+        if setting.trim().is_empty() {
             return Err(Error::InvalidConfig(
-                "cannot prepare_batch on a read-only session".to_string(),
+                "setting name cannot be empty".to_string(),
             ));
         }
-        let (res, guard) = self.inner.acquire_active_resource()?;
-        let abort_slot = Arc::clone(&res.batch_abort);
-        let headers = merge_headers_case_insensitive([&self.inner.session_headers, &opts.headers]);
-        let db = opts.database.clone().unwrap_or_else(|| {
-            self.inner
-                .database
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-        });
-        let inner = Arc::clone(&self.inner);
-        let on_in_tx = Arc::new(move |in_tx: Option<bool>, ok: bool| {
-            inner.update_state(in_tx, ok);
-        });
-        let batch = Batch::new(
-            Arc::clone(&self.inner.transport),
-            db,
-            insert_sql,
-            opts,
-            headers,
-            Some(self.inner.session_params()),
-            Some(on_in_tx),
-            guard.disarm(),
-            Some(abort_slot),
-        )?;
-        Ok(batch)
+        let literal = format_sql_literal(&value.into())?;
+        let sql = format!("SET {} = {literal}", quote_identifier(setting));
+        self.exec(&sql).await
     }
 
-    /// Starts an interactive MVCC transaction on this existing session (borrowing the session).
-    pub async fn begin_tx(&self, mut opts: TxOptions) -> Result<Tx> {
-        if self.inner.default_read_only {
-            opts.read_only = true;
+    /// Prepares a named server-side statement (`PREPARE <quoted_name> AS <sql>`) (`CLIENT_CONTRACT.md` §9.5).
+    pub async fn prepare(&self, name: &str, sql: &str) -> Result<ExecResult> {
+        if name.trim().is_empty() {
+            return Err(Error::InvalidConfig(
+                "prepared statement name cannot be empty".to_string(),
+            ));
         }
-        Tx::begin(self.clone(), false, opts).await
+        let stmt = format!("PREPARE {} AS {sql}", quote_identifier(name));
+        self.exec(&stmt).await
     }
 
-    /// Runs an interactive transaction closure on this session, with optional `max_retries` on
-    /// `TRANSACTION_CONFLICT` (`1110`, HTTP `409`).
-    pub async fn tx<F, Fut, T>(&self, mut opts: TxOptions, f: F) -> Result<T>
-    where
-        F: FnMut(Tx) -> Fut,
-        Fut: std::future::Future<Output = Result<T>>,
-    {
-        if self.inner.default_read_only {
-            opts.read_only = true;
+    /// Executes a prepared statement (`EXECUTE <quoted_name> [(args...)]`) (`CLIENT_CONTRACT.md` §9.5).
+    pub async fn execute_prepared(&self, name: &str, args: &[Value]) -> Result<QueryResult> {
+        if name.trim().is_empty() {
+            return Err(Error::InvalidConfig(
+                "prepared statement name cannot be empty".to_string(),
+            ));
         }
-        crate::tx::run_tx_on_session(self.clone(), false, opts, f).await
+        let quoted = quote_identifier(name);
+        let stmt = if args.is_empty() {
+            format!("EXECUTE {quoted}")
+        } else {
+            let mut lits = Vec::with_capacity(args.len());
+            for arg in args {
+                lits.push(format_sql_literal(arg)?);
+            }
+            format!("EXECUTE {quoted}({})", lits.join(", "))
+        };
+        self.query(&stmt).await
+    }
+
+    /// Deallocates a prepared statement (`DEALLOCATE PREPARE <quoted_name>`) (`CLIENT_CONTRACT.md` §9.5).
+    pub async fn deallocate(&self, name: &str) -> Result<ExecResult> {
+        if name.trim().is_empty() {
+            return Err(Error::InvalidConfig(
+                "prepared statement name cannot be empty".to_string(),
+            ));
+        }
+        let stmt = format!("DEALLOCATE PREPARE {}", quote_identifier(name));
+        self.exec(&stmt).await
     }
 
     /// Closes any active streaming cursor and terminates the server-side session (`session_close=1`),
@@ -505,7 +587,7 @@ impl Session {
         // to observe the closed socket and release the session reservation before accepting
         // `session_close=1`. Retry briefly on `INVALID_TRANSACTION_STATE` in that case.
         let max_attempts = if aborted_active { 12u32 } else { 1u32 };
-        let mut delay = std::time::Duration::from_millis(5);
+        let mut delay = Duration::from_millis(5);
         for attempt in 0..max_attempts {
             match self
                 .inner
@@ -524,7 +606,7 @@ impl Session {
                         && err.is_code(crate::error::ErrorCode::INVALID_TRANSACTION_STATE) =>
                 {
                     tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(std::time::Duration::from_millis(100));
+                    delay = (delay * 2).min(Duration::from_millis(100));
                 }
                 Err(err) => return Err(err),
             }
@@ -532,10 +614,135 @@ impl Session {
         Ok(())
     }
 
+    // -------------------------------------------------------------------------
+    // Internal Helpers
+    // -------------------------------------------------------------------------
+
+    /// Internal helper used by [`Tx`] for transaction control statements (`BEGIN [READ ONLY]`,
+    /// `COMMIT`, `ROLLBACK`, `SAVEPOINT`, etc.), which MUST always be sent via `POST` even on a
+    /// read-only session.
+    pub(crate) async fn exec_control(
+        &self,
+        sql: &str,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<ExecResult> {
+        let start = Instant::now();
+        let (slot, _guard) = self.inner.acquire_stream_slot()?;
+        let opts = RequestOptions {
+            headers: headers.clone(),
+            ..RequestOptions::default()
+        };
+        let resp = self.send_execute(sql.to_string(), &opts, true).await?;
+        let status = resp.status;
+        let endpoint = resp.endpoint;
+        let in_transaction = resp.in_transaction;
+        install_stream(&slot, resp.body);
+        let abortable: ByteStream = Box::pin(AbortableByteStream { slot });
+        drain_stream_checked(abortable).await?;
+        Ok(ExecResult::from_meta(ResponseMeta {
+            endpoint,
+            duration: start.elapsed(),
+            http_status: status,
+            in_transaction,
+        }))
+    }
+
+    async fn insert_raw_stream(
+        &self,
+        table: &str,
+        format: Format,
+        body: ByteStream,
+        opts: InsertOptions,
+    ) -> Result<InsertResult> {
+        let start = Instant::now();
+        let (_slot, _guard) = self.inner.acquire_stream_slot()?;
+        let insert_sql = build_table_insert_sql(table, &opts.columns)?;
+        let query = normalize_batch_insert_sql(&insert_sql, format)?;
+        let encoded_params = encode_params(&opts.params)?;
+        let headers = merge_headers_case_insensitive([&self.inner.session_headers, &opts.headers]);
+        let db = opts.database.unwrap_or_else(|| {
+            self.inner
+                .database
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        });
+        let req = InsertRequest {
+            database: db,
+            query,
+            params: encoded_params,
+            session: Some(self.inner.session_params()),
+            timeout: opts.timeout.or(self.inner.default_query_timeout),
+            headers,
+            body,
+        };
+        let res = self.inner.transport.insert(req).await;
+        match res {
+            Ok(resp) => {
+                self.inner.update_state(resp.in_transaction, true);
+                let meta = ResponseMeta {
+                    endpoint: resp.endpoint,
+                    duration: start.elapsed(),
+                    http_status: resp.status,
+                    in_transaction: resp.in_transaction,
+                };
+                Ok(InsertResult::new(0, 1, meta))
+            }
+            Err(err) => {
+                if let Some(s) = err.as_server() {
+                    self.inner.update_state(s.in_transaction, false);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn open_batch(
+        &self,
+        target: &str,
+        force_table: bool,
+        mut opts: BatchOptions,
+    ) -> Result<Batch> {
+        if self.inner.default_read_only {
+            return Err(Error::InvalidConfig(
+                "cannot open batch on a read-only session".to_string(),
+            ));
+        }
+        let (res, guard) = self.inner.acquire_active_resource()?;
+        let abort_slot = Arc::clone(&res.batch_abort);
+        let headers = merge_headers_case_insensitive([&self.inner.session_headers, &opts.headers]);
+        if opts.timeout.is_none() {
+            opts.timeout = self.inner.default_query_timeout;
+        }
+        let db = opts.database.clone().unwrap_or_else(|| {
+            self.inner
+                .database
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        });
+        let inner = Arc::clone(&self.inner);
+        let on_in_tx = Arc::new(move |in_tx: Option<bool>, ok: bool| {
+            inner.update_state(in_tx, ok);
+        });
+        Batch::new(
+            Arc::clone(&self.inner.transport),
+            db,
+            target,
+            force_table,
+            opts,
+            headers,
+            Some(self.inner.session_params()),
+            Some(on_in_tx),
+            guard.disarm(),
+            Some(abort_slot),
+        )
+    }
+
     async fn send_execute(
         &self,
         sql: String,
-        opts: &QueryOptions,
+        opts: &RequestOptions,
         force_post_control: bool,
     ) -> Result<crate::transport::TransportResponse> {
         let encoded_params = encode_params(&opts.params)?;
@@ -558,7 +765,7 @@ impl Session {
             params: encoded_params,
             read_only,
             session: Some(self.inner.session_params()),
-            timeout: opts.timeout,
+            timeout: opts.timeout.or(self.inner.default_query_timeout),
             headers,
         };
         match self.inner.transport.execute(req).await {
@@ -583,9 +790,7 @@ fn install_stream(slot: &SharedStreamSlot, body: ByteStream) {
     }
 }
 
-pub(crate) fn encode_params(
-    params: &BTreeMap<String, crate::types::Value>,
-) -> Result<BTreeMap<String, String>> {
+pub(crate) fn encode_params(params: &BTreeMap<String, Value>) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     for (k, v) in params {
         if k.is_empty() {

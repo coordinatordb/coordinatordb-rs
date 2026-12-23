@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "spec_version": "1.0.0",
+  "spec_version": "2.0.0",
   "source": "database/crates/coordinator-types/src/error_code.rs",
   "codes": [
     {
@@ -1016,6 +1016,20 @@
       "name": "QUERY_WAS_CANCELLED",
       "category": "resource_limit",
       "http_status": 400,
+      "retryable": false
+    },
+    {
+      "code": 6008,
+      "name": "ASYNC_INSERT_QUEUE_FULL",
+      "category": "resource_limit",
+      "http_status": 503,
+      "retryable": false
+    },
+    {
+      "code": 6009,
+      "name": "ASYNC_INSERT_TIMEOUT",
+      "category": "resource_limit",
+      "http_status": 504,
       "retryable": false
     }
   ]

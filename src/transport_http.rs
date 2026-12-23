@@ -30,8 +30,8 @@ use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme
 use crate::error::{parse_server_error, Error, Result};
 use crate::options::{merge_headers_case_insensitive, Endpoint, Options, TlsConfig};
 use crate::transport::{
-    BoxFuture, InsertRequest, PingResult, SessionParams, Transport, TransportRequest,
-    TransportResponse,
+    BoxFuture, InsertRequest, PingResult, SessionParams, Transport, TransportInsertResponse,
+    TransportRequest, TransportResponse,
 };
 use crate::tsv::ByteStream;
 
@@ -302,10 +302,12 @@ impl HttpTransport {
         let fut = self.client.request(req);
         let res = run_with_deadline(deadline, fut).await?;
         res.map_err(|err| {
-            let pre_connect = err.is_connect();
+            let dial_failed = err.is_connect();
+            let timed_out = error_chain_is_timeout(&err);
             Error::Connection {
                 message: err.to_string(),
-                pre_connect,
+                dial_failed,
+                timed_out,
                 source: Some(Box::new(err)),
             }
         })
@@ -436,6 +438,7 @@ impl HttpTransport {
         Ok(TransportResponse {
             status: status.as_u16(),
             content_type: content_type_hdr,
+            endpoint: ep.base_url(),
             in_transaction,
             body: incoming_to_byte_stream(resp.into_body(), deadline),
         })
@@ -464,7 +467,8 @@ impl Transport for HttpTransport {
             }
             Err(last_err.unwrap_or_else(|| Error::Connection {
                 message: "no endpoints configured".to_string(),
-                pre_connect: true,
+                dial_failed: true,
+                timed_out: false,
                 source: None,
             }))
         })
@@ -492,19 +496,21 @@ impl Transport for HttpTransport {
             }
             Err(last_err.unwrap_or_else(|| Error::Connection {
                 message: "no endpoints configured".to_string(),
-                pre_connect: true,
+                dial_failed: true,
+                timed_out: false,
                 source: None,
             }))
         })
     }
 
-    fn insert(&self, req: InsertRequest) -> BoxFuture<'_, Result<Option<bool>>> {
+    fn insert(&self, req: InsertRequest) -> BoxFuture<'_, Result<TransportInsertResponse>> {
         Box::pin(async move {
             let order = self.endpoint_order(req.session.as_ref());
             if order.is_empty() {
                 return Err(Error::Connection {
                     message: "no endpoints configured".to_string(),
-                    pre_connect: true,
+                    dial_failed: true,
+                    timed_out: false,
                     source: None,
                 });
             }
@@ -594,7 +600,11 @@ impl Transport for HttpTransport {
                         )
                         .await?;
                         self.active_endpoint.store(idx, Ordering::Relaxed);
-                        return Ok(in_transaction);
+                        return Ok(TransportInsertResponse {
+                            status: status.as_u16(),
+                            endpoint: ep.base_url(),
+                            in_transaction,
+                        });
                     }
                     Err(err) => {
                         let can_failover = can_failover_session
@@ -610,7 +620,8 @@ impl Transport for HttpTransport {
 
             Err(last_err.unwrap_or_else(|| Error::Connection {
                 message: "no endpoints configured".to_string(),
-                pre_connect: true,
+                dial_failed: true,
+                timed_out: false,
                 source: None,
             }))
         })
@@ -667,11 +678,11 @@ fn should_failover_error(err: &Error, is_read_only: bool) -> bool {
     match err {
         // Pre-connect dial/DNS failure is ALWAYS safe to fail over.
         Error::Connection {
-            pre_connect: true, ..
+            dial_failed: true, ..
         } => true,
         // Post-connect I/O failure or timeout is ONLY safe to fail over on read-only operations.
         Error::Connection {
-            pre_connect: false, ..
+            dial_failed: false, ..
         }
         | Error::Timeout(_) => is_read_only,
         Error::Server(s) => {
@@ -682,6 +693,19 @@ fn should_failover_error(err: &Error, is_read_only: bool) -> bool {
         }
         _ => false,
     }
+}
+
+fn error_chain_is_timeout(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == std::io::ErrorKind::TimedOut {
+                return true;
+            }
+        }
+        cur = e.source();
+    }
+    false
 }
 
 fn check_not_redirect(status: StatusCode) -> Result<()> {
@@ -790,7 +814,8 @@ fn incoming_to_byte_stream(incoming: Incoming, deadline: Option<Instant>) -> Byt
                     Poll::Ready(Some(Err(err))) => {
                         return Poll::Ready(Some(Err(Error::Connection {
                             message: format!("mid-stream HTTP read error: {err}"),
-                            pre_connect: false,
+                            dial_failed: false,
+                            timed_out: error_chain_is_timeout(&err),
                             source: Some(Box::new(err)),
                         })));
                     }
@@ -835,7 +860,8 @@ async fn read_limited_body(mut incoming: Incoming, limit: usize) -> Result<Vec<u
     while let Some(frame_res) = incoming.frame().await {
         let frame = frame_res.map_err(|err| Error::Connection {
             message: format!("HTTP body read error: {err}"),
-            pre_connect: false,
+            dial_failed: false,
+            timed_out: error_chain_is_timeout(&err),
             source: Some(Box::new(err)),
         })?;
         if let Ok(data) = frame.into_data() {

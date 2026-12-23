@@ -13,7 +13,7 @@ use crate::tsv::ByteStream;
 /// Boxed future alias used by object-safe [`Transport`] methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Result returned by [`Transport::ping`], [`crate::Client::ping`], and [`crate::Client::ping_with_timeout`].
+/// Result returned by [`Transport::ping`] and [`crate::Client::ping`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PingResult {
     /// Always `true` on a successful ping response.
@@ -85,12 +85,28 @@ impl std::fmt::Debug for InsertRequest {
     }
 }
 
+/// Response metadata attached to [`crate::QueryResult`], [`crate::ExecResult`],
+/// [`crate::InsertResult`], and [`crate::ExportResult`] (`CLIENT_CONTRACT.md` §9.3).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ResponseMeta {
+    /// Base URL of the responding CoordinatorDB node (e.g. `"http://127.0.0.1:24702"`).
+    pub endpoint: String,
+    /// End-to-end elapsed duration of the request/execution.
+    pub duration: Duration,
+    /// HTTP status code returned by the server (e.g. `200`).
+    pub http_status: u16,
+    /// Parsed `X-CoordinatorDB-In-Transaction` response header (`Some(true/false)` inside sessions).
+    pub in_transaction: Option<bool>,
+}
+
 /// Streaming response returned by [`Transport::execute`].
 pub struct TransportResponse {
     /// HTTP status code (`200`).
     pub status: u16,
     /// Response `Content-Type` header value.
     pub content_type: String,
+    /// Base URL of the responding CoordinatorDB endpoint.
+    pub endpoint: String,
     /// Parsed `X-CoordinatorDB-In-Transaction` response header (`Some(true/false)` on session responses).
     pub in_transaction: Option<bool>,
     /// Streaming HTTP response body bytes.
@@ -102,9 +118,21 @@ impl std::fmt::Debug for TransportResponse {
         f.debug_struct("TransportResponse")
             .field("status", &self.status)
             .field("content_type", &self.content_type)
+            .field("endpoint", &self.endpoint)
             .field("in_transaction", &self.in_transaction)
             .finish()
     }
+}
+
+/// Response returned by [`Transport::insert`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransportInsertResponse {
+    /// HTTP status code (`200`).
+    pub status: u16,
+    /// Base URL of the responding CoordinatorDB endpoint.
+    pub endpoint: String,
+    /// Parsed `X-CoordinatorDB-In-Transaction` response header when present.
+    pub in_transaction: Option<bool>,
 }
 
 /// Pluggable low-level transport interface for CoordinatorDB HTTP communication.
@@ -119,8 +147,7 @@ pub trait Transport: Send + Sync + std::fmt::Debug {
     fn execute(&self, req: TransportRequest) -> BoxFuture<'_, Result<TransportResponse>>;
 
     /// Executes a streaming `POST /?query=INSERT+...+FORMAT+<fmt>` request.
-    /// Returns the `X-CoordinatorDB-In-Transaction` header value when present.
-    fn insert(&self, req: InsertRequest) -> BoxFuture<'_, Result<Option<bool>>>;
+    fn insert(&self, req: InsertRequest) -> BoxFuture<'_, Result<TransportInsertResponse>>;
 
     /// Closes a stateful HTTP session (`POST /?session_id=<id>&session_close=1`),
     /// forwarding session headers so reverse proxies / auth gateways stay consistent.
@@ -204,7 +231,7 @@ impl Transport for RetryTransport {
         })
     }
 
-    fn insert(&self, req: InsertRequest) -> BoxFuture<'_, Result<Option<bool>>> {
+    fn insert(&self, req: InsertRequest) -> BoxFuture<'_, Result<TransportInsertResponse>> {
         // Streaming inserts are mutating and non-replayable; never retry automatically.
         self.inner.insert(req)
     }

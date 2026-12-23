@@ -1,5 +1,5 @@
 //! Conformance test suite verifying 100% parity with `spec/error_codes.json`,
-//! `spec/formats.json`, and `spec/conformance.json` (CoordinatorDB Client Contract v1.0).
+//! `spec/formats.json`, and `spec/conformance.json` (CoordinatorDB Client Contract v2.0).
 
 use std::fs;
 use std::path::PathBuf;
@@ -11,7 +11,7 @@ use coordinatordb::sql::{
 use coordinatordb::tsv::unescape_tsv_bytes;
 use coordinatordb::{
     parse_dsn, parse_server_error, ColumnType, CoordinatorDate, CoordinatorDateTime, Decimal,
-    ErrorCode, Format, Uuid, Value,
+    Error, ErrorCode, Format, ServerErrorKind, Uuid, Value,
 };
 use serde_json::Value as JsonValue;
 
@@ -26,9 +26,9 @@ fn load_spec_json(file: &str) -> JsonValue {
 }
 
 #[test]
-fn matches_all_145_error_codes_and_metadata() {
+fn matches_all_147_error_codes_and_metadata() {
     let doc = load_spec_json("error_codes.json");
-    assert_eq!(doc["spec_version"].as_str(), Some("1.0.0"));
+    assert_eq!(doc["spec_version"].as_str(), Some("2.0.0"));
     let list = doc["codes"].as_array().expect("codes array");
     assert_eq!(ErrorCode::ALL.len(), list.len());
 
@@ -57,9 +57,9 @@ fn matches_all_145_error_codes_and_metadata() {
 }
 
 #[test]
-fn matches_all_22_formats_and_capabilities() {
+fn matches_all_23_formats_and_capabilities() {
     let doc = load_spec_json("formats.json");
-    assert_eq!(doc["spec_version"].as_str(), Some("1.0.0"));
+    assert_eq!(doc["spec_version"].as_str(), Some("2.0.0"));
     let list = doc["formats"].as_array().expect("formats array");
     assert_eq!(Format::ALL.len(), list.len());
 
@@ -108,7 +108,7 @@ fn matches_all_22_formats_and_capabilities() {
 #[test]
 fn passes_all_conformance_golden_vectors() {
     let doc = load_spec_json("conformance.json");
-    assert_eq!(doc["spec_version"].as_str(), Some("1.0.0"));
+    assert_eq!(doc["spec_version"].as_str(), Some("2.0.0"));
 
     // 1. Valid DSNs
     for case in doc["dsn_valid"].as_array().unwrap() {
@@ -219,6 +219,61 @@ fn passes_all_conformance_golden_vectors() {
             err.is_retryable(),
             case["expected_retryable"].as_bool().unwrap()
         );
+    }
+
+    // 3b. Typed server error subtypes (`error_subtypes`)
+    for case in doc["error_subtypes"].as_array().unwrap() {
+        let status = case["http_status"].as_u64().unwrap() as u16;
+        let body = case["body"].as_str().unwrap();
+        let expected_code = case["expected_code"].as_i64().unwrap() as i32;
+        let expected_name = case["expected_name"].as_str().unwrap();
+        let expected_subtype = case["expected_subtype"].as_str().unwrap();
+
+        let srv = parse_server_error(status, body, None);
+        assert_eq!(srv.code.0, expected_code, "code mismatch for {body:?}");
+        assert_eq!(srv.name, expected_name, "name mismatch for {body:?}");
+        assert_eq!(
+            srv.kind().as_str(),
+            expected_subtype,
+            "kind mismatch for status={status} body={body:?}"
+        );
+        assert_eq!(srv.subtype(), srv.kind());
+
+        let err = Error::Server(srv.clone());
+        assert_eq!(err.server_kind(), Some(srv.kind()));
+        assert_eq!(
+            err.is_authentication(),
+            expected_subtype == "authentication"
+        );
+        assert_eq!(err.is_permission(), expected_subtype == "permission");
+        assert_eq!(
+            err.is_transaction_conflict(),
+            expected_subtype == "transaction_conflict"
+        );
+        assert_eq!(
+            err.is_constraint_violation(),
+            expected_subtype == "constraint_violation"
+        );
+        assert_eq!(err.is_rate_limit(), expected_subtype == "rate_limit");
+        assert_eq!(
+            err.is_cluster_failover(),
+            expected_subtype == "cluster_failover"
+        );
+        assert_eq!(err.is_sql(), expected_subtype == "sql");
+        assert_eq!(err.is_coordinator(), expected_subtype == "coordinator");
+
+        let expected_kind = match expected_subtype {
+            "authentication" => ServerErrorKind::Authentication,
+            "permission" => ServerErrorKind::Permission,
+            "transaction_conflict" => ServerErrorKind::TransactionConflict,
+            "constraint_violation" => ServerErrorKind::ConstraintViolation,
+            "rate_limit" => ServerErrorKind::RateLimit,
+            "cluster_failover" => ServerErrorKind::ClusterFailover,
+            "sql" => ServerErrorKind::Sql,
+            "coordinator" => ServerErrorKind::Coordinator,
+            other => panic!("unexpected subtype in conformance.json: {other}"),
+        };
+        assert_eq!(srv.kind(), expected_kind);
     }
 
     // 4. Column types

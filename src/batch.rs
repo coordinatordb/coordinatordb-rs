@@ -1,4 +1,4 @@
-//! O(1)-memory streaming batch inserter (`Batch`) over chunked HTTP `POST`.
+//! O(1)-memory streaming batch inserter ([`Batch`]) over chunked HTTP `POST`.
 //!
 //! Defaults to `FORMAT sql_values` (`CLIENT_CONTRACT.md` §7) to preserve exact distinction
 //! between `""` / `"NULL"` and SQL `NULL`, high-precision `Decimal(38, 10)`, and 128/256-bit integers.
@@ -6,21 +6,26 @@
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Instant;
 
 use bytes::Bytes;
 use futures_core::Stream;
-use std::sync::Mutex;
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::error::{Error, Result};
 use crate::format::Format;
 use crate::options::BatchOptions;
-use crate::rows::OnCloseHook;
-use crate::sql::{extract_insert_column_list, format_sql_literal, normalize_batch_insert_sql};
-use crate::transport::{InsertRequest, SessionParams, Transport};
+use crate::rows::{InsertResult, OnCloseHook};
+use crate::sql::{
+    extract_insert_column_list, format_sql_literal, leading_keyword, normalize_batch_insert_sql,
+    quote_identifier,
+};
+use crate::transport::{
+    InsertRequest, ResponseMeta, SessionParams, Transport, TransportInsertResponse,
+};
 use crate::tsv::{encode_tsv_cell, ByteStream};
 use crate::types::Value;
 
@@ -30,12 +35,14 @@ const FLUSH_BUFFER_BYTES: usize = 64 * 1024;
 pub(crate) type InTxCallback = Arc<dyn Fn(Option<bool>, bool) + Send + Sync>;
 pub(crate) type BatchAbortSlot = Arc<Mutex<Option<AbortHandle>>>;
 
-/// Streaming batch inserter created via `Client::prepare_batch`, `Session::prepare_batch`, or `Tx::prepare_batch`.
+/// Streaming batch inserter created via [`crate::Client::batch`], [`crate::Session::batch`],
+/// [`crate::Tx::batch`], or [`crate::Executor::batch`].
 pub struct Batch {
     transport: Arc<dyn Transport>,
     database: String,
     insert_query: String,
     format: Format,
+    column_names: Option<Vec<String>>,
     expected_cols: Option<usize>,
     batch_size: usize,
     headers: BTreeMap<String, String>,
@@ -46,11 +53,13 @@ pub struct Batch {
     abort_slot: Option<BatchAbortSlot>,
 
     // Lazy streaming state (started on first validated row!)
+    started_at: Instant,
     tx: Option<mpsc::Sender<Result<Bytes>>>,
-    task: Option<JoinHandle<Result<Option<bool>>>>,
+    task: Option<JoinHandle<Result<TransportInsertResponse>>>,
     buf: Vec<u8>,
     rows_buffered: usize,
     total_rows: u64,
+    batches_sent: u64,
     finished: bool,
 }
 
@@ -60,8 +69,47 @@ impl std::fmt::Debug for Batch {
             .field("insert_query", &self.insert_query)
             .field("format", &self.format)
             .field("total_rows", &self.total_rows)
+            .field("batches_sent", &self.batches_sent)
             .field("finished", &self.finished)
             .finish()
+    }
+}
+
+/// Resolves a batch target string — either a full `INSERT ...` SQL statement or a raw table name
+/// (safely quoted via `quote_identifier`, optionally with `BatchOptions::columns`).
+pub(crate) fn resolve_batch_target_sql(
+    target: &str,
+    columns: &[String],
+    force_table_name: bool,
+) -> Result<String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err(Error::InvalidConfig(
+            "batch target table or INSERT SQL cannot be empty".to_string(),
+        ));
+    }
+    let is_insert_stmt = !force_table_name
+        && leading_keyword(trimmed) == "INSERT"
+        && trimmed.len() > 6
+        && trimmed.as_bytes()[6..]
+            .iter()
+            .any(|b| b.is_ascii_whitespace());
+
+    if is_insert_stmt {
+        Ok(trimmed.to_string())
+    } else {
+        let mut sql = format!("INSERT INTO {}", quote_identifier(trimmed));
+        if !columns.is_empty() {
+            sql.push_str(" (");
+            for (i, col) in columns.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(", ");
+                }
+                sql.push_str(&quote_identifier(col));
+            }
+            sql.push(')');
+        }
+        Ok(sql)
     }
 }
 
@@ -70,7 +118,8 @@ impl Batch {
     pub(crate) fn new(
         transport: Arc<dyn Transport>,
         database: String,
-        sql: &str,
+        target: &str,
+        force_table_name: bool,
         opts: BatchOptions,
         headers: BTreeMap<String, String>,
         session: Option<SessionParams>,
@@ -80,18 +129,21 @@ impl Batch {
     ) -> Result<Self> {
         if !matches!(opts.format, Format::SqlValues | Format::Tsv) {
             return Err(Error::InvalidConfig(format!(
-                "Batch supports Format::SqlValues or Format::Tsv, got {} (use insert_stream for arbitrary formats)",
+                "Batch supports Format::SqlValues or Format::Tsv, got {} (use insert_with for arbitrary formats)",
                 opts.format
             )));
         }
-        let insert_query = normalize_batch_insert_sql(sql, opts.format)?;
-        let expected_cols = extract_insert_column_list(&insert_query).map(|c| c.len());
+        let resolved_sql = resolve_batch_target_sql(target, &opts.columns, force_table_name)?;
+        let insert_query = normalize_batch_insert_sql(&resolved_sql, opts.format)?;
+        let column_names = extract_insert_column_list(&insert_query);
+        let expected_cols = column_names.as_ref().map(|c| c.len());
 
         Ok(Self {
             transport,
             database,
             insert_query,
             format: opts.format,
+            column_names,
             expected_cols,
             batch_size: opts.batch_size.max(1),
             headers,
@@ -100,21 +152,23 @@ impl Batch {
             on_in_tx,
             on_close,
             abort_slot,
+            started_at: Instant::now(),
             tx: None,
             task: None,
             buf: Vec::with_capacity(FLUSH_BUFFER_BYTES),
             rows_buffered: 0,
             total_rows: 0,
+            batches_sent: 0,
             finished: false,
         })
     }
 
-    /// Returns the number of rows appended so far.
-    pub fn rows_appended(&self) -> u64 {
+    /// Returns the number of rows appended/written so far.
+    pub fn rows_sent(&self) -> u64 {
         self.total_rows
     }
 
-    /// Encodes and appends a single row to the streaming batch.
+    /// Encodes and appends a single positional row to the streaming batch.
     ///
     /// Row validation & encoding happen BEFORE opening the underlying HTTP stream (`L-1`).
     pub async fn append(&mut self, values: &[Value]) -> Result<()> {
@@ -150,23 +204,72 @@ impl Batch {
         self.total_rows += 1;
 
         if self.rows_buffered >= self.batch_size || self.buf.len() >= FLUSH_BUFFER_BYTES {
-            self.flush_buffer().await?;
+            self.flush().await?;
         }
         Ok(())
     }
 
-    /// Flushes remaining buffered rows, closes the request body, and awaits server confirmation.
+    /// Encodes and appends a single row keyed by column name.
+    ///
+    /// Requires an explicit column list in the target `INSERT INTO tbl (col1, col2)` or
+    /// [`BatchOptions::columns`]. Missing columns default to [`Value::Null`]; unknown column
+    /// keys are rejected with [`Error::InvalidConfig`].
+    pub async fn append_named(&mut self, row: &BTreeMap<String, Value>) -> Result<()> {
+        let Some(cols) = self.column_names.as_ref() else {
+            return Err(Error::InvalidConfig(
+                "append_named requires an explicit column list in BatchOptions::columns or INSERT INTO tbl (...)"
+                    .to_string(),
+            ));
+        };
+        for key in row.keys() {
+            if !cols.iter().any(|c| c == key) {
+                return Err(Error::InvalidConfig(format!(
+                    "unknown column {key:?} in append_named (expected one of {cols:?})"
+                )));
+            }
+        }
+        let values: Vec<Value> = cols
+            .iter()
+            .map(|c| row.get(c).cloned().unwrap_or(Value::Null))
+            .collect();
+        self.append(&values).await
+    }
+
+    /// Flushes currently buffered rows to the underlying chunked HTTP request stream.
+    pub async fn flush(&mut self) -> Result<()> {
+        if self.finished {
+            return Err(Error::Protocol("batch is already finished".to_string()));
+        }
+        self.flush_buffer().await
+    }
+
+    /// Flushes remaining buffered rows, closes the request body, awaits server confirmation,
+    /// and returns an [`InsertResult`] with row/batch counts and [`ResponseMeta`].
     ///
     /// Calling `send()` on an empty batch (0 appended rows) is a clean no-op.
-    pub async fn send(mut self) -> Result<u64> {
+    pub async fn send(mut self) -> Result<InsertResult> {
         if self.finished {
-            return Ok(self.total_rows);
+            return Ok(InsertResult::new(
+                self.total_rows,
+                self.batches_sent,
+                ResponseMeta {
+                    duration: self.started_at.elapsed(),
+                    ..ResponseMeta::default()
+                },
+            ));
         }
         self.finished = true;
 
         if self.total_rows == 0 {
             self.release_guard();
-            return Ok(0);
+            return Ok(InsertResult::new(
+                0,
+                0,
+                ResponseMeta {
+                    duration: self.started_at.elapsed(),
+                    ..ResponseMeta::default()
+                },
+            ));
         }
 
         if !self.buf.is_empty() {
@@ -184,10 +287,20 @@ impl Batch {
         // Close sender so HTTP chunked body terminates cleanly.
         drop(self.tx.take());
 
-        let res = self.await_task().await;
+        let resp = self.await_task().await;
         self.release_guard();
-        res?;
-        Ok(self.total_rows)
+        let resp = resp?;
+        let meta = ResponseMeta {
+            endpoint: resp.endpoint,
+            duration: self.started_at.elapsed(),
+            http_status: resp.status,
+            in_transaction: resp.in_transaction,
+        };
+        Ok(InsertResult::new(
+            self.total_rows,
+            self.batches_sent.max(1),
+            meta,
+        ))
     }
 
     /// Aborts an in-progress batch without committing remaining rows.
@@ -238,6 +351,7 @@ impl Batch {
         if self.tx.is_some() {
             return;
         }
+        self.started_at = Instant::now();
         let (tx, rx) = mpsc::channel::<Result<Bytes>>(CHANNEL_CAPACITY);
         let body = mpsc_to_byte_stream(rx);
         let req = InsertRequest {
@@ -276,32 +390,39 @@ impl Batch {
                 Err(err) => Err(err),
                 Ok(_) => Err(Error::Connection {
                     message: "batch HTTP stream closed unexpectedly".to_string(),
-                    pre_connect: false,
+                    dial_failed: false,
+                    timed_out: false,
                     source: None,
                 }),
             };
         }
+        self.batches_sent += 1;
         Ok(())
     }
 
-    async fn await_task(&mut self) -> Result<()> {
+    async fn await_task(&mut self) -> Result<TransportInsertResponse> {
         let Some(task) = self.task.take() else {
-            return Ok(());
+            return Ok(TransportInsertResponse {
+                status: 200,
+                endpoint: String::new(),
+                in_transaction: None,
+            });
         };
         if let Some(slot) = &self.abort_slot {
             let _ = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         }
         let res = task.await.map_err(|e| Error::Connection {
             message: format!("batch upload task failed: {e}"),
-            pre_connect: false,
+            dial_failed: false,
+            timed_out: false,
             source: None,
         })?;
         match res {
-            Ok(in_tx) => {
+            Ok(resp) => {
                 if let Some(cb) = &self.on_in_tx {
-                    cb(in_tx, true);
+                    cb(resp.in_transaction, true);
                 }
-                Ok(())
+                Ok(resp)
             }
             Err(err) => {
                 if let (Some(cb), Some(s)) = (&self.on_in_tx, err.as_server()) {

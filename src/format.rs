@@ -27,7 +27,7 @@ impl HeaderMode {
     }
 }
 
-/// All 22 built-in CoordinatorDB data formats (`spec/formats.json`).
+/// All 23 built-in CoordinatorDB data formats (`spec/formats.json`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Format {
     /// `arrow_file`.
@@ -42,6 +42,8 @@ pub enum Format {
     BinaryRowsWithColumnNames,
     /// `binary_rows_with_column_names_and_types`.
     BinaryRowsWithColumnNamesAndTypes,
+    /// `chart`.
+    Chart,
     /// `csv`.
     Csv,
     /// `csv_with_column_names`.
@@ -77,7 +79,7 @@ pub enum Format {
 }
 
 impl Format {
-    /// All 22 canonical formats in alphabetical order.
+    /// All 23 canonical formats in alphabetical order.
     pub const ALL: &'static [Self] = &[
         Self::ArrowFile,
         Self::ArrowStream,
@@ -85,6 +87,7 @@ impl Format {
         Self::BinaryRows,
         Self::BinaryRowsWithColumnNames,
         Self::BinaryRowsWithColumnNamesAndTypes,
+        Self::Chart,
         Self::Csv,
         Self::CsvWithColumnNames,
         Self::CsvWithColumnNamesAndTypes,
@@ -112,6 +115,7 @@ impl Format {
             Self::BinaryRows => "binary_rows",
             Self::BinaryRowsWithColumnNames => "binary_rows_with_column_names",
             Self::BinaryRowsWithColumnNamesAndTypes => "binary_rows_with_column_names_and_types",
+            Self::Chart => "chart",
             Self::Csv => "csv",
             Self::CsvWithColumnNames => "csv_with_column_names",
             Self::CsvWithColumnNamesAndTypes => "csv_with_column_names_and_types",
@@ -142,6 +146,7 @@ impl Format {
             "binary_rows_with_column_names_and_types" => {
                 Some(Self::BinaryRowsWithColumnNamesAndTypes)
             }
+            "chart" => Some(Self::Chart),
             "csv" => Some(Self::Csv),
             "csv_with_column_names" => Some(Self::CsvWithColumnNames),
             "csv_with_column_names_and_types" => Some(Self::CsvWithColumnNamesAndTypes),
@@ -171,6 +176,7 @@ impl Format {
             Self::BinaryRows => true,
             Self::BinaryRowsWithColumnNames => true,
             Self::BinaryRowsWithColumnNamesAndTypes => true,
+            Self::Chart => false,
             Self::Csv => true,
             Self::CsvWithColumnNames => true,
             Self::CsvWithColumnNamesAndTypes => true,
@@ -199,6 +205,7 @@ impl Format {
             Self::BinaryRows => false,
             Self::BinaryRowsWithColumnNames => true,
             Self::BinaryRowsWithColumnNamesAndTypes => true,
+            Self::Chart => true,
             Self::Csv => true,
             Self::CsvWithColumnNames => true,
             Self::CsvWithColumnNamesAndTypes => true,
@@ -227,6 +234,7 @@ impl Format {
             Self::BinaryRows => "",
             Self::BinaryRowsWithColumnNames => "application/octet-stream",
             Self::BinaryRowsWithColumnNamesAndTypes => "application/octet-stream",
+            Self::Chart => "image/svg+xml; charset=UTF-8",
             Self::Csv => "text/csv; charset=UTF-8; header=absent",
             Self::CsvWithColumnNames => "text/csv; charset=UTF-8; header=present",
             Self::CsvWithColumnNamesAndTypes => "text/csv; charset=UTF-8; header=present",
@@ -257,6 +265,7 @@ impl Format {
             Self::BinaryRows => HeaderMode::None,
             Self::BinaryRowsWithColumnNames => HeaderMode::Names,
             Self::BinaryRowsWithColumnNamesAndTypes => HeaderMode::NamesAndTypes,
+            Self::Chart => HeaderMode::None,
             Self::Csv => HeaderMode::None,
             Self::CsvWithColumnNames => HeaderMode::Names,
             Self::CsvWithColumnNamesAndTypes => HeaderMode::NamesAndTypes,
@@ -285,6 +294,7 @@ impl Format {
             Self::BinaryRows => false,
             Self::BinaryRowsWithColumnNames => true,
             Self::BinaryRowsWithColumnNamesAndTypes => true,
+            Self::Chart => false,
             Self::Csv => false,
             Self::CsvWithColumnNames => true,
             Self::CsvWithColumnNamesAndTypes => true,
@@ -313,6 +323,7 @@ impl Format {
             Self::BinaryRows => false,
             Self::BinaryRowsWithColumnNames => false,
             Self::BinaryRowsWithColumnNamesAndTypes => false,
+            Self::Chart => false,
             Self::Csv => false,
             Self::CsvWithColumnNames => false,
             Self::CsvWithColumnNamesAndTypes => false,
@@ -341,6 +352,7 @@ impl Format {
             Self::BinaryRows => false,
             Self::BinaryRowsWithColumnNames => false,
             Self::BinaryRowsWithColumnNamesAndTypes => false,
+            Self::Chart => false,
             Self::Csv => false,
             Self::CsvWithColumnNames => false,
             Self::CsvWithColumnNamesAndTypes => false,

@@ -1,13 +1,19 @@
-//! Streaming O(1)-memory tabular cursor (`Rows`), typed [`Row`] accessors, and raw [`ExportStream`].
+//! Streaming O(1)-memory tabular cursor ([`QueryResult`]), typed [`Row`] accessors,
+//! [`ExecResult`], [`InsertResult`], and raw streaming [`ExportResult`].
 
 use std::collections::HashMap;
+use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
-use std::pin::Pin;
-use std::task::{Context, Poll};
+use futures_core::Stream;
+use tokio::io::AsyncWriteExt;
 
 use crate::error::{Error, Result};
+use crate::transport::ResponseMeta;
 use crate::tsv::{
     decode_cell, parse_data_line, parse_header_line, ByteStream, TsvLineReader,
     KEEP_ALIVE_DRAIN_LIMIT,
@@ -42,31 +48,109 @@ impl Drop for HookGuard {
     }
 }
 
-/// Streaming raw byte cursor returned by `export_stream`.
-pub struct ExportStream {
+/// Result returned by [`crate::Client::exec`], [`crate::Client::exec_with`], and [`crate::Executor::exec`] (`CLIENT_CONTRACT.md` §9.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecResult {
+    /// Complete response metadata.
+    pub meta: ResponseMeta,
+    /// End-to-end execution duration.
+    pub duration: Duration,
+    /// Base URL of the responding CoordinatorDB node.
+    pub endpoint: String,
+    /// HTTP status code returned by the server (e.g. `200`).
+    pub http_status: u16,
+    /// Parsed `X-CoordinatorDB-In-Transaction` response header when present.
+    pub in_transaction: Option<bool>,
+}
+
+impl ExecResult {
+    /// Constructs an [`ExecResult`] from [`ResponseMeta`].
+    pub fn from_meta(meta: ResponseMeta) -> Self {
+        let duration = meta.duration;
+        let endpoint = meta.endpoint.clone();
+        let http_status = meta.http_status;
+        let in_transaction = meta.in_transaction;
+        Self {
+            meta,
+            duration,
+            endpoint,
+            http_status,
+            in_transaction,
+        }
+    }
+
+    /// Returns the response metadata.
+    pub fn meta(&self) -> &ResponseMeta {
+        &self.meta
+    }
+}
+
+/// Result returned by [`crate::Client::insert`], [`crate::Client::insert_with`],
+/// [`crate::Executor::insert`], and [`crate::Batch::send`] (`CLIENT_CONTRACT.md` §9.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InsertResult {
+    /// Number of rows written (0 for raw pre-formatted byte/stream inserts where row count is unknown).
+    pub rows_sent: u64,
+    /// Number of streaming flush chunks / batches sent.
+    pub batches: u64,
+    /// End-to-end elapsed duration of the insert operation.
+    pub duration: Duration,
+    /// Base URL of the responding CoordinatorDB node.
+    pub endpoint: String,
+    /// Complete response metadata.
+    pub meta: ResponseMeta,
+}
+
+impl InsertResult {
+    /// Constructs an [`InsertResult`] from counts and [`ResponseMeta`].
+    pub fn new(rows_sent: u64, batches: u64, meta: ResponseMeta) -> Self {
+        let duration = meta.duration;
+        let endpoint = meta.endpoint.clone();
+        Self {
+            rows_sent,
+            batches,
+            duration,
+            endpoint,
+            meta,
+        }
+    }
+
+    /// Returns the response metadata.
+    pub fn meta(&self) -> &ResponseMeta {
+        &self.meta
+    }
+}
+
+/// Streaming raw byte result returned by [`crate::Client::export`],
+/// [`crate::Client::export_with`], and [`crate::Executor::export`] (`CLIENT_CONTRACT.md` §9.3).
+pub struct ExportResult {
     stream: Option<ByteStream>,
     content_type: String,
+    meta: ResponseMeta,
     on_close: Option<OnCloseHook>,
 }
 
-impl std::fmt::Debug for ExportStream {
+impl std::fmt::Debug for ExportResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ExportStream")
+        f.debug_struct("ExportResult")
             .field("content_type", &self.content_type)
+            .field("meta", &self.meta)
             .field("closed", &self.stream.is_none())
             .finish()
     }
 }
 
-impl ExportStream {
+impl ExportResult {
     pub(crate) fn new(
         stream: ByteStream,
         content_type: String,
+        meta: ResponseMeta,
         on_close: Option<OnCloseHook>,
     ) -> Self {
         Self {
             stream: Some(stream),
             content_type,
+            meta,
             on_close,
         }
     }
@@ -74,6 +158,61 @@ impl ExportStream {
     /// HTTP `Content-Type` header returned by CoordinatorDB.
     pub fn content_type(&self) -> &str {
         &self.content_type
+    }
+
+    /// Returns response metadata (`endpoint`, `duration`, `http_status`, `in_transaction`).
+    pub fn meta(&self) -> &ResponseMeta {
+        &self.meta
+    }
+
+    /// Converts this export result into a raw [`ByteStream`], preserving any active session
+    /// stream cleanup guard until the returned stream finishes or is dropped.
+    pub fn into_stream(mut self) -> ByteStream {
+        struct GuardedStream {
+            inner: Option<ByteStream>,
+            on_close: Option<OnCloseHook>,
+        }
+        impl Stream for GuardedStream {
+            type Item = Result<Bytes>;
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                let Some(inner) = self.inner.as_mut() else {
+                    return Poll::Ready(None);
+                };
+                match inner.as_mut().poll_next(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(None) => {
+                        self.inner = None;
+                        if let Some(hook) = self.on_close.take() {
+                            hook();
+                        }
+                        Poll::Ready(None)
+                    }
+                    Poll::Ready(Some(Err(e))) => {
+                        self.inner = None;
+                        if let Some(hook) = self.on_close.take() {
+                            hook();
+                        }
+                        Poll::Ready(Some(Err(e)))
+                    }
+                    Poll::Ready(Some(Ok(b))) => Poll::Ready(Some(Ok(b))),
+                }
+            }
+        }
+        impl Drop for GuardedStream {
+            fn drop(&mut self) {
+                self.inner = None;
+                if let Some(hook) = self.on_close.take() {
+                    hook();
+                }
+            }
+        }
+
+        let inner = self.stream.take();
+        let on_close = self.on_close.take();
+        Box::pin(GuardedStream { inner, on_close })
     }
 
     /// Pulls the next byte chunk from the response stream.
@@ -90,12 +229,38 @@ impl ExportStream {
     }
 
     /// Collects the entire remaining stream into memory, propagating any mid-stream error.
-    pub async fn collect_bytes(mut self) -> Result<Vec<u8>> {
+    pub async fn bytes(mut self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         while let Some(chunk) = self.next_chunk().await? {
             out.extend_from_slice(&chunk);
         }
         Ok(out)
+    }
+
+    /// Streams the exported payload directly to a local file in O(1) memory, returning total bytes written.
+    pub async fn save_to(mut self, path: impl AsRef<Path>) -> Result<u64> {
+        let mut file = tokio::fs::File::create(path).await?;
+        let mut written = 0u64;
+        while let Some(chunk) = self.next_chunk().await? {
+            file.write_all(&chunk).await?;
+            written += chunk.len() as u64;
+        }
+        file.flush().await?;
+        Ok(written)
+    }
+
+    /// Streams the exported payload directly into an async writer in O(1) memory, returning total bytes written.
+    pub async fn write_to<W: tokio::io::AsyncWrite + Unpin>(
+        mut self,
+        writer: &mut W,
+    ) -> Result<u64> {
+        let mut written = 0u64;
+        while let Some(chunk) = self.next_chunk().await? {
+            writer.write_all(&chunk).await?;
+            written += chunk.len() as u64;
+        }
+        writer.flush().await?;
+        Ok(written)
     }
 
     /// Closes the stream immediately and releases any owning session stream guard.
@@ -111,7 +276,7 @@ impl ExportStream {
     }
 }
 
-impl Drop for ExportStream {
+impl Drop for ExportResult {
     fn drop(&mut self) {
         self.finish_close();
     }
@@ -139,7 +304,46 @@ async fn poll_next_bytes(stream: &mut ByteStream) -> Result<Option<Bytes>> {
     Next(stream).await
 }
 
-/// A single decoded row returned by [`Rows::next_row`].
+/// Column selector accepted by [`QueryResult::column`] (0-based index or column name).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnRef<'a> {
+    /// 0-based column index.
+    Index(usize),
+    /// Column name (exact match, falling back to ASCII case-insensitive match).
+    Name(&'a str),
+}
+
+/// Conversion trait allowing [`QueryResult::column`] to accept either `usize` or `&str`/`&String`.
+pub trait IntoColumnRef<'a> {
+    /// Converts `self` into a [`ColumnRef`].
+    fn into_column_ref(self) -> ColumnRef<'a>;
+}
+
+impl<'a> IntoColumnRef<'a> for ColumnRef<'a> {
+    fn into_column_ref(self) -> ColumnRef<'a> {
+        self
+    }
+}
+
+impl<'a> IntoColumnRef<'a> for usize {
+    fn into_column_ref(self) -> ColumnRef<'a> {
+        ColumnRef::Index(self)
+    }
+}
+
+impl<'a> IntoColumnRef<'a> for &'a str {
+    fn into_column_ref(self) -> ColumnRef<'a> {
+        ColumnRef::Name(self)
+    }
+}
+
+impl<'a> IntoColumnRef<'a> for &'a String {
+    fn into_column_ref(self) -> ColumnRef<'a> {
+        ColumnRef::Name(self.as_str())
+    }
+}
+
+/// A single decoded row returned by [`QueryResult`].
 #[derive(Debug, Clone)]
 pub struct Row {
     columns: Arc<[ColumnType]>,
@@ -171,18 +375,7 @@ impl Row {
 
     /// Looks up a column index by exact name (falling back to ASCII case-insensitive match).
     pub fn column_index(&self, name: &str) -> Result<usize> {
-        if let Some(&idx) = self.name_index.get(name) {
-            return Ok(idx);
-        }
-        if let Some((idx, _)) = self
-            .columns
-            .iter()
-            .enumerate()
-            .find(|(_, c)| c.name.eq_ignore_ascii_case(name))
-        {
-            return Ok(idx);
-        }
-        Err(Error::Decode(format!("unknown column {name:?}")))
+        resolve_column_index(&self.columns, &self.name_index, ColumnRef::Name(name))
     }
 
     /// Returns the decoded [`Value`] at `index`.
@@ -224,6 +417,35 @@ impl Row {
     pub fn get_by_name<T: FromValue>(&self, name: &str) -> Result<T> {
         let idx = self.column_index(name)?;
         self.get(idx)
+    }
+}
+
+fn resolve_column_index(
+    columns: &[ColumnType],
+    name_index: &HashMap<String, usize>,
+    col: ColumnRef<'_>,
+) -> Result<usize> {
+    match col {
+        ColumnRef::Index(idx) => {
+            if idx < columns.len() {
+                Ok(idx)
+            } else {
+                Err(Error::Decode(format!("column index {idx} out of bounds")))
+            }
+        }
+        ColumnRef::Name(name) => {
+            if let Some(&idx) = name_index.get(name) {
+                return Ok(idx);
+            }
+            if let Some((idx, _)) = columns
+                .iter()
+                .enumerate()
+                .find(|(_, c)| c.name.eq_ignore_ascii_case(name))
+            {
+                return Ok(idx);
+            }
+            Err(Error::Decode(format!("unknown column {name:?}")))
+        }
     }
 }
 
@@ -471,28 +693,31 @@ impl FromValue for Uuid {
     }
 }
 
-/// Streaming O(1)-memory tabular result cursor over `tsv_with_column_names_and_types`.
-pub struct Rows {
+/// Streaming O(1)-memory tabular result cursor over `tsv_with_column_names_and_types`
+/// (`CLIENT_CONTRACT.md` §9.4).
+pub struct QueryResult {
     reader: TsvLineReader,
     columns: Arc<[ColumnType]>,
     name_index: Arc<HashMap<String, usize>>,
+    meta: ResponseMeta,
     raw_strings: bool,
     eof: bool,
     closed: bool,
     on_close: Option<OnCloseHook>,
 }
 
-impl std::fmt::Debug for Rows {
+impl std::fmt::Debug for QueryResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Rows")
+        f.debug_struct("QueryResult")
             .field("columns", &self.columns.len())
+            .field("meta", &self.meta)
             .field("eof", &self.eof)
             .field("closed", &self.closed)
             .finish()
     }
 }
 
-impl Rows {
+impl QueryResult {
     /// Parses the two header lines (`names`, `types`) of a `tsv_with_column_names_and_types` stream.
     ///
     /// Rejects non-TSV responses and non-empty headerless TSV (`text/tab-separated-values` without
@@ -500,6 +725,7 @@ impl Rows {
     pub(crate) async fn from_stream(
         stream: ByteStream,
         content_type: &str,
+        meta: ResponseMeta,
         raw_strings: bool,
         on_close: Option<OnCloseHook>,
     ) -> Result<Self> {
@@ -512,7 +738,7 @@ impl Rows {
         if has_ct && !is_tsv {
             reader.close(0).await;
             return Err(Error::Protocol(format!(
-                "query returned non-TSV content-type {content_type:?}; remove explicit FORMAT clause or use export_stream()"
+                "query returned non-TSV content-type {content_type:?}; remove explicit FORMAT clause or use export()"
             )));
         }
 
@@ -527,6 +753,7 @@ impl Rows {
                     reader,
                     columns: Arc::from([]),
                     name_index: Arc::new(HashMap::new()),
+                    meta,
                     raw_strings,
                     eof: true,
                     closed: true,
@@ -542,7 +769,7 @@ impl Rows {
         if is_headerless_tsv {
             reader.close(0).await;
             return Err(Error::Protocol(format!(
-                "query returned headerless TSV ({content_type:?}, first line {:?}); remove explicit FORMAT clause or use export_stream()",
+                "query returned headerless TSV ({content_type:?}, first line {:?}); remove explicit FORMAT clause or use export()",
                 String::from_utf8_lossy(&name_line)
             )));
         }
@@ -583,6 +810,7 @@ impl Rows {
             reader,
             columns: Arc::from(cols),
             name_index: Arc::new(name_index),
+            meta,
             raw_strings,
             eof: false,
             closed: false,
@@ -598,6 +826,11 @@ impl Rows {
     /// Returns column names in order.
     pub fn columns(&self) -> Vec<&str> {
         self.columns.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    /// Returns response metadata (`endpoint`, `duration`, `http_status`, `in_transaction`).
+    pub fn meta(&self) -> &ResponseMeta {
+        &self.meta
     }
 
     /// Reads and decodes the next row in O(1) memory, returning `Ok(None)` at EOF.
@@ -632,13 +865,76 @@ impl Rows {
         }
     }
 
-    /// Collects all remaining rows into a `Vec<Row>`.
-    pub async fn collect_all(mut self) -> Result<Vec<Row>> {
+    /// Collects all remaining rows into a `Vec<Row>` and closes the cursor.
+    pub async fn all(mut self) -> Result<Vec<Row>> {
         let mut rows = Vec::new();
         while let Some(row) = self.next_row().await? {
             rows.push(row);
         }
+        self.close().await;
         Ok(rows)
+    }
+
+    /// Expects **exactly 1** remaining row; returns [`Error::NoRows`] if 0 rows or
+    /// [`Error::TooManyRows`] if >1 row, always closing the cursor cleanly.
+    pub async fn one(mut self) -> Result<Row> {
+        let first = self.next_row().await?;
+        let Some(row) = first else {
+            self.close().await;
+            return Err(Error::NoRows);
+        };
+        let second = self.next_row().await?;
+        self.close().await;
+        if second.is_some() {
+            return Err(Error::TooManyRows);
+        }
+        Ok(row)
+    }
+
+    /// Returns the first remaining row, or `Ok(None)` when 0 rows remain, always closing the cursor.
+    pub async fn first(mut self) -> Result<Option<Row>> {
+        let first = self.next_row().await?;
+        self.close().await;
+        Ok(first)
+    }
+
+    /// Extracts column 0 of the single/first row via [`FromValue`], failing with [`Error::NoRows`]
+    /// if 0 rows remain, always closing the cursor cleanly.
+    pub async fn scalar<T: FromValue>(mut self) -> Result<T> {
+        let first = self.next_row().await?;
+        self.close().await;
+        match first {
+            Some(row) => row.get::<T>(0),
+            None => Err(Error::NoRows),
+        }
+    }
+
+    /// Collects all values of a single column by 0-based index (`usize`) or column name (`&str`).
+    pub async fn column<'a, T: FromValue>(mut self, col: impl IntoColumnRef<'a>) -> Result<Vec<T>> {
+        let col_ref = col.into_column_ref();
+        if self.columns.is_empty() && self.eof {
+            self.close().await;
+            return Ok(Vec::new());
+        }
+        let idx = match resolve_column_index(&self.columns, &self.name_index, col_ref) {
+            Ok(i) => i,
+            Err(err) => {
+                self.close().await;
+                return Err(err);
+            }
+        };
+        let mut out = Vec::new();
+        while let Some(row) = self.next_row().await? {
+            match row.get::<T>(idx) {
+                Ok(v) => out.push(v),
+                Err(err) => {
+                    self.close().await;
+                    return Err(err);
+                }
+            }
+        }
+        self.close().await;
+        Ok(out)
     }
 
     /// Closes the cursor, draining up to 512 unread bytes for HTTP/1.1 keep-alive reuse
@@ -658,7 +954,7 @@ impl Rows {
     }
 }
 
-impl Drop for Rows {
+impl Drop for QueryResult {
     fn drop(&mut self) {
         if !self.closed {
             self.closed = true;

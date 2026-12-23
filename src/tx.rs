@@ -1,7 +1,10 @@
-//! Interactive MVCC ACID transactions (`Tx`) with savepoints, strict isolation validation,
-//! safe commit failure rollback (`H-2`), and callback-level `TRANSACTION_CONFLICT` retries.
+//! Interactive MVCC ACID transactions ([`Tx`]) implementing [`crate::Executor`]
+//! (`query`, `exec`, `insert`, `batch`, `export`), manual and scoped savepoints,
+//! strict isolation validation, safe commit failure rollback (`H-2`), and callback-level
+//! `TRANSACTION_CONFLICT` retries.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,12 +12,14 @@ use std::time::Duration;
 use crate::batch::Batch;
 use crate::error::{Error, ErrorCode, Result};
 use crate::format::Format;
-use crate::options::{merge_headers_case_insensitive, BatchOptions, QueryOptions, TxOptions};
-use crate::rows::{ExportStream, FromValue, Row, Rows};
+use crate::options::{
+    merge_headers_case_insensitive, BatchOptions, InsertData, InsertOptions, RequestOptions,
+    TxOptions,
+};
+use crate::rows::{ExecResult, ExportResult, InsertResult, QueryResult};
 use crate::session::Session;
 use crate::sql::quote_identifier;
 use crate::transport::jitter_fraction;
-use crate::tsv::ByteStream;
 
 #[derive(Debug)]
 struct TxInner {
@@ -27,7 +32,10 @@ struct TxInner {
 
 /// Interactive MVCC Snapshot Isolation (`REPEATABLE READ`) transaction.
 ///
-/// Cheaply cloneable handle backed by a stateful [`Session`].
+/// Cheaply cloneable handle backed by a stateful [`Session`]. Implements [`crate::Executor`]
+/// (`query`, `exec`, `insert`, `batch`, `export`), plus transaction control methods
+/// (`session_id`, `in_transaction`, `savepoint`, `with_savepoint`, `rollback_to`,
+/// `release_savepoint`, `commit`, `rollback`).
 #[derive(Debug, Clone)]
 pub struct Tx {
     inner: Arc<TxInner>,
@@ -62,13 +70,100 @@ impl Tx {
         })
     }
 
-    /// Returns the underlying stateful `session_id`.
-    pub fn session_id(&self) -> &str {
-        self.inner.session.session_id()
+    // -------------------------------------------------------------------------
+    // Direct Execution Operations (`CLIENT_CONTRACT.md` §9.2, §9.5)
+    // -------------------------------------------------------------------------
+
+    /// Executes a result-producing SQL query inside this transaction.
+    pub async fn query(&self, sql: &str) -> Result<QueryResult> {
+        self.query_with(sql, RequestOptions::default()).await
     }
 
-    /// Returns `true` if this transaction has already been committed or rolled back.
-    pub fn is_done(&self) -> bool {
+    /// Executes a result-producing SQL query with [`RequestOptions`] inside this transaction.
+    pub async fn query_with(&self, sql: &str, opts: RequestOptions) -> Result<QueryResult> {
+        self.ensure_open()?;
+        let opts = self.apply_request_opts(opts);
+        self.inner.session.query_with(sql, opts).await
+    }
+
+    /// Executes a DDL/DML SQL statement inside this transaction.
+    pub async fn exec(&self, sql: &str) -> Result<ExecResult> {
+        self.exec_with(sql, RequestOptions::default()).await
+    }
+
+    /// Executes a DDL/DML SQL statement with [`RequestOptions`] inside this transaction.
+    pub async fn exec_with(&self, sql: &str, opts: RequestOptions) -> Result<ExecResult> {
+        self.ensure_open()?;
+        let opts = self.apply_request_opts(opts);
+        self.inner.session.exec_with(sql, opts).await
+    }
+
+    /// Inserts structured rows or raw formatted bytes/streams into `table` inside this transaction.
+    pub async fn insert(&self, table: &str, data: impl Into<InsertData>) -> Result<InsertResult> {
+        self.insert_with(table, data, InsertOptions::default())
+            .await
+    }
+
+    /// Inserts structured rows or raw formatted bytes/streams into `table` with [`InsertOptions`].
+    pub async fn insert_with(
+        &self,
+        table: &str,
+        data: impl Into<InsertData>,
+        opts: InsertOptions,
+    ) -> Result<InsertResult> {
+        self.ensure_open()?;
+        let opts = self.apply_insert_opts(opts);
+        self.inner.session.insert_with(table, data, opts).await
+    }
+
+    /// Opens an O(1)-memory streaming [`Batch`] inside this transaction.
+    pub fn batch(&self, target: &str, mut opts: BatchOptions) -> Result<Batch> {
+        self.ensure_open()?;
+        if self.inner.read_only {
+            return Err(Error::InvalidConfig(
+                "cannot open batch inside a read-only transaction".to_string(),
+            ));
+        }
+        if !self.inner.headers.is_empty() {
+            opts.headers = merge_headers_case_insensitive([&self.inner.headers, &opts.headers]);
+        }
+        self.inner.session.open_batch(target, false, opts)
+    }
+
+    /// Executes `sql` in any supported CoordinatorDB output [`Format`] inside this transaction.
+    pub async fn export(&self, sql: &str, format: Format) -> Result<ExportResult> {
+        self.export_with(sql, format, RequestOptions::default())
+            .await
+    }
+
+    /// Executes `sql` in any output [`Format`] with [`RequestOptions`] inside this transaction.
+    pub async fn export_with(
+        &self,
+        sql: &str,
+        format: Format,
+        opts: RequestOptions,
+    ) -> Result<ExportResult> {
+        self.ensure_open()?;
+        let opts = self.apply_request_opts(opts);
+        self.inner.session.export_with(sql, format, opts).await
+    }
+
+    // -------------------------------------------------------------------------
+    // Transaction Control Methods (`CLIENT_CONTRACT.md` §9.5)
+    // -------------------------------------------------------------------------
+
+    /// Returns the underlying stateful `session_id`.
+    pub fn session_id(&self) -> &str {
+        self.inner.session.id()
+    }
+
+    /// Returns `true` if this transaction is active and the server reports an open transaction
+    /// (`X-CoordinatorDB-In-Transaction: 1`).
+    pub fn in_transaction(&self) -> bool {
+        !self.is_done() && self.inner.session.in_transaction()
+    }
+
+    pub(crate) fn is_done(&self) -> bool {
         self.inner.done.load(Ordering::Acquire)
     }
 
@@ -79,7 +174,7 @@ impl Tx {
         Ok(())
     }
 
-    fn apply_query_opts(&self, mut opts: QueryOptions) -> QueryOptions {
+    fn apply_request_opts(&self, mut opts: RequestOptions) -> RequestOptions {
         if !self.inner.headers.is_empty() {
             opts.headers = merge_headers_case_insensitive([&self.inner.headers, &opts.headers]);
         }
@@ -89,102 +184,18 @@ impl Tx {
         opts
     }
 
-    /// Executes a SQL statement within this transaction.
-    pub async fn exec(&self, sql: &str) -> Result<()> {
-        self.exec_with(sql, QueryOptions::default()).await
-    }
-
-    /// Executes a SQL statement with [`QueryOptions`] within this transaction.
-    pub async fn exec_with(&self, sql: &str, opts: QueryOptions) -> Result<()> {
-        self.ensure_open()?;
-        let opts = self.apply_query_opts(opts);
-        self.inner.session.exec_with(sql, opts).await
-    }
-
-    /// Executes a query within this transaction (read-your-own-writes) and returns streaming [`Rows`].
-    pub async fn query(&self, sql: &str) -> Result<Rows> {
-        self.query_with(sql, QueryOptions::default()).await
-    }
-
-    /// Executes a query with [`QueryOptions`] within this transaction.
-    pub async fn query_with(&self, sql: &str, opts: QueryOptions) -> Result<Rows> {
-        self.ensure_open()?;
-        let opts = self.apply_query_opts(opts);
-        self.inner.session.query_with(sql, opts).await
-    }
-
-    /// Executes a query within this transaction and collects all rows.
-    pub async fn query_all(&self, sql: &str) -> Result<Vec<Row>> {
-        self.query_all_with(sql, QueryOptions::default()).await
-    }
-
-    /// Executes a query with [`QueryOptions`] within this transaction and collects all rows.
-    pub async fn query_all_with(&self, sql: &str, opts: QueryOptions) -> Result<Vec<Row>> {
-        self.ensure_open()?;
-        let opts = self.apply_query_opts(opts);
-        self.inner.session.query_all_with(sql, opts).await
-    }
-
-    /// Executes a query within this transaction and extracts the scalar value from column 0, row 0.
-    pub async fn query_scalar<T: FromValue>(&self, sql: &str) -> Result<T> {
-        self.query_scalar_with(sql, QueryOptions::default()).await
-    }
-
-    /// Executes a query with [`QueryOptions`] within this transaction and extracts a scalar.
-    pub async fn query_scalar_with<T: FromValue>(
-        &self,
-        sql: &str,
-        opts: QueryOptions,
-    ) -> Result<T> {
-        self.ensure_open()?;
-        let opts = self.apply_query_opts(opts);
-        self.inner.session.query_scalar_with(sql, opts).await
-    }
-
-    /// Exports query results in any output format within this transaction.
-    pub async fn export_stream(
-        &self,
-        sql: &str,
-        format: Format,
-        opts: QueryOptions,
-    ) -> Result<ExportStream> {
-        self.ensure_open()?;
-        let opts = self.apply_query_opts(opts);
-        self.inner.session.export_stream(sql, format, opts).await
-    }
-
-    /// Streams raw bytes into `INSERT ... FORMAT <format>` within this transaction.
-    pub async fn insert_stream(
-        &self,
-        insert_sql: &str,
-        format: Format,
-        body: ByteStream,
-        opts: QueryOptions,
-    ) -> Result<()> {
-        self.ensure_open()?;
-        let opts = self.apply_query_opts(opts);
-        self.inner
-            .session
-            .insert_stream(insert_sql, format, body, opts)
-            .await
-    }
-
-    /// Creates a streaming [`Batch`] bound to this transaction.
-    pub fn prepare_batch(&self, insert_sql: &str, mut opts: BatchOptions) -> Result<Batch> {
-        self.ensure_open()?;
-        if self.inner.read_only {
-            return Err(Error::InvalidConfig(
-                "cannot prepare_batch inside a read-only transaction".to_string(),
-            ));
-        }
+    fn apply_insert_opts(&self, mut opts: InsertOptions) -> InsertOptions {
         if !self.inner.headers.is_empty() {
             opts.headers = merge_headers_case_insensitive([&self.inner.headers, &opts.headers]);
         }
-        self.inner.session.prepare_batch(insert_sql, opts)
+        if self.inner.read_only {
+            opts.read_only = Some(true);
+        }
+        opts
     }
 
     /// Creates a named savepoint (`SAVEPOINT <ident>`). Rejects empty/whitespace names (`M-9`).
-    pub async fn savepoint(&self, name: &str) -> Result<()> {
+    pub async fn savepoint(&self, name: &str) -> Result<ExecResult> {
         self.ensure_open()?;
         let ident = validate_savepoint_name(name)?;
         self.inner
@@ -194,7 +205,7 @@ impl Tx {
     }
 
     /// Rolls back to a named savepoint (`ROLLBACK TO SAVEPOINT <ident>`).
-    pub async fn rollback_to(&self, name: &str) -> Result<()> {
+    pub async fn rollback_to(&self, name: &str) -> Result<ExecResult> {
         self.ensure_open()?;
         let ident = validate_savepoint_name(name)?;
         self.inner
@@ -207,13 +218,44 @@ impl Tx {
     }
 
     /// Releases a named savepoint (`RELEASE SAVEPOINT <ident>`).
-    pub async fn release_savepoint(&self, name: &str) -> Result<()> {
+    pub async fn release_savepoint(&self, name: &str) -> Result<ExecResult> {
         self.ensure_open()?;
         let ident = validate_savepoint_name(name)?;
         self.inner
             .session
             .exec_control(&format!("RELEASE SAVEPOINT {ident}"), &self.inner.headers)
             .await
+    }
+
+    /// Runs a scoped closure inside a named savepoint (`CLIENT_CONTRACT.md` §9.5).
+    ///
+    /// Executes `SAVEPOINT <quoted>`, invokes `f(tx)`, executes `RELEASE SAVEPOINT <quoted>` on
+    /// `Ok`, or best-effort `ROLLBACK TO SAVEPOINT <quoted>` on `Err` (propagating the original error).
+    pub async fn with_savepoint<F, Fut, T>(&self, name: &str, f: F) -> Result<T>
+    where
+        F: FnOnce(Tx) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        self.savepoint(name).await?;
+        let mut guard = SavepointDropGuard {
+            tx: self.clone(),
+            name: name.to_string(),
+            armed: true,
+        };
+        let res = f(self.clone()).await;
+        guard.armed = false;
+        match res {
+            Ok(val) => {
+                self.release_savepoint(name).await?;
+                Ok(val)
+            }
+            Err(err) => {
+                if !self.is_done() {
+                    let _ = self.rollback_to(name).await;
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Commits the transaction (`COMMIT`) and closes the underlying session if owned.
@@ -228,7 +270,7 @@ impl Tx {
             .exec_control("COMMIT", &self.inner.headers)
             .await;
         match commit_res {
-            Ok(()) => {
+            Ok(_) => {
                 self.inner.done.store(true, Ordering::Release);
                 if self.inner.owns_session {
                     let _ = self.inner.session.close().await;
@@ -274,6 +316,56 @@ impl Tx {
     }
 }
 
+struct SavepointDropGuard {
+    tx: Tx,
+    name: String,
+    armed: bool,
+}
+
+impl Drop for SavepointDropGuard {
+    fn drop(&mut self) {
+        if self.armed && !self.tx.is_done() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let tx = self.tx.clone();
+                let name = std::mem::take(&mut self.name);
+                handle.spawn(async move {
+                    let _ = tx.rollback_to(&name).await;
+                });
+            }
+        }
+    }
+}
+
+struct ScopedTxCleanupGuard {
+    session: Session,
+    owns_session: bool,
+    active_tx: Option<Tx>,
+    armed: bool,
+}
+
+impl Drop for ScopedTxCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let tx = self.active_tx.take();
+            let session = self.session.clone();
+            let owns = self.owns_session;
+            handle.spawn(async move {
+                if let Some(tx) = tx {
+                    if !tx.is_done() {
+                        let _ = tx.rollback().await;
+                    }
+                }
+                if owns {
+                    let _ = session.close().await;
+                }
+            });
+        }
+    }
+}
+
 fn validate_savepoint_name(name: &str) -> Result<String> {
     if name.trim().is_empty() {
         return Err(Error::InvalidSavepoint(
@@ -291,16 +383,38 @@ pub(crate) async fn run_tx_on_session<F, Fut, T>(
 ) -> Result<T>
 where
     F: FnMut(Tx) -> Fut,
-    Fut: std::future::Future<Output = Result<T>>,
+    Fut: Future<Output = Result<T>>,
 {
-    opts.isolation.validate()?;
+    if let Err(err) = opts.isolation.validate() {
+        if owns_session {
+            let _ = session.close().await;
+        }
+        return Err(err);
+    }
     let max_retries = opts.max_retries;
     let base_delay = opts.retry_base_delay;
     let max_delay = opts.retry_max_delay;
 
+    let mut cleanup = ScopedTxCleanupGuard {
+        session: session.clone(),
+        owns_session,
+        active_tx: None,
+        armed: true,
+    };
+
     let mut attempt = 0u32;
     loop {
-        let tx = Tx::begin(session.clone(), false, opts.clone()).await?;
+        let tx = match Tx::begin(session.clone(), false, opts.clone()).await {
+            Ok(tx) => tx,
+            Err(err) => {
+                cleanup.armed = false;
+                if owns_session {
+                    let _ = session.close().await;
+                }
+                return Err(err);
+            }
+        };
+        cleanup.active_tx = Some(tx.clone());
         let cb_res = f(tx.clone()).await;
 
         let final_res = match cb_res {
@@ -327,20 +441,23 @@ where
                 Err(cb_err)
             }
         };
+        cleanup.active_tx = None;
 
         match final_res {
             Ok(val) => {
+                cleanup.armed = false;
                 if owns_session {
                     let _ = session.close().await;
                 }
                 return Ok(val);
             }
-            Err(err) if attempt < max_retries && err.is_code(ErrorCode::TRANSACTION_CONFLICT) => {
+            Err(err) if attempt < max_retries && err.is_transaction_conflict() => {
                 let delay = conflict_backoff(attempt, base_delay, max_delay);
                 attempt += 1;
                 tokio::time::sleep(delay).await;
             }
             Err(err) => {
+                cleanup.armed = false;
                 if owns_session {
                     let _ = session.close().await;
                 }

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "spec_version": "1.0.0",
+  "spec_version": "2.0.0",
   "source": "database/crates/coordinator-fileformat/src/format.rs",
   "formats": [
     {
@@ -60,6 +60,16 @@
       "content_type": "application/octet-stream",
       "header_mode": "names_and_types",
       "has_header": true,
+      "supports_random_access": false,
+      "has_external_schema": false
+    },
+    {
+      "name": "chart",
+      "is_input": false,
+      "is_output": true,
+      "content_type": "image/svg+xml; charset=UTF-8",
+      "header_mode": "none",
+      "has_header": false,
       "supports_random_access": false,
       "has_external_schema": false
     },

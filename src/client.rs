@@ -1,166 +1,580 @@
-//! High-level async [`Client`] for CoordinatorDB.
+//! High-level async [`Client`] for CoordinatorDB (Variant 3: Immutable Scoped Client & Short Methods,
+//! `CLIENT_CONTRACT.md` §9).
 
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::batch::Batch;
 use crate::error::{Error, Result};
+use crate::executor::{build_table_insert_sql, bytes_to_byte_stream};
 use crate::format::Format;
-use crate::options::{parse_dsn, BatchOptions, Options, QueryOptions, SessionOptions, TxOptions};
-use crate::rows::{drain_stream_checked, ExportStream, FromValue, Row, Rows};
+use crate::hooks::{HookedTransport, Hooks};
+use crate::options::{
+    merge_headers_case_insensitive, parse_dsn, BatchOptions, InsertData, InsertOptions, Options,
+    RequestOptions, SessionOptions, TxOptions,
+};
+use crate::rows::{drain_stream_checked, ExecResult, ExportResult, InsertResult, QueryResult};
 use crate::session::{encode_params, Session};
 use crate::sql::{
     bind_positional_args, normalize_batch_insert_sql, prepare_for_format,
     prepare_for_tsv_with_types,
 };
-use crate::transport::{InsertRequest, PingResult, RetryTransport, Transport, TransportRequest};
+use crate::transport::{
+    InsertRequest, PingResult, ResponseMeta, RetryTransport, Transport, TransportRequest,
+};
 use crate::transport_http::HttpTransport;
 use crate::tsv::ByteStream;
 use crate::tx::{run_tx_on_session, Tx};
 
-/// High-level async CoordinatorDB client.
+/// High-level async CoordinatorDB client implementing [`crate::Executor`].
 ///
 /// Cheaply cloneable (`Arc`-backed) and `Send + Sync` for concurrent use across Tokio tasks.
+///
+/// Immutable scoped modifiers (`with_database`, `with_read_only`, `with_timeout`, `with_headers`,
+/// `with_header`, `with_hook`, `with_raw_strings`) return lightweight scoped clones sharing the
+/// exact same underlying transport connection pool without tearing it down on scoped `close()`.
 #[derive(Debug, Clone)]
 pub struct Client {
+    /// Shared underlying transport pool (HttpTransport or custom Transport, optionally wrapped in RetryTransport).
+    base_transport: Arc<dyn Transport>,
+    /// Effective transport (either `base_transport` directly or wrapped with `HookedTransport`).
     transport: Arc<dyn Transport>,
+    /// Immutable scoped options for this client handle.
     options: Arc<Options>,
+    /// Primary resolved endpoint base URL (used for pre-request hook events).
+    default_endpoint: Arc<str>,
+    /// True only on root clients created via `connect`/`from_options`/`with_transport`.
+    owns_transport: bool,
+    /// Shared closed flag for the root transport owner.
+    root_closed: Arc<AtomicBool>,
+    /// Handle-local closed flag (independent on scoped clones so scoped `close()` never closes root).
+    local_closed: Arc<AtomicBool>,
 }
 
 impl Client {
-    /// Opens a CoordinatorDB client from explicit [`Options`].
-    pub fn open(options: Options) -> Result<Self> {
+    /// Connects to CoordinatorDB from a canonical DSN string
+    /// (`coordinatordb://...`, `http://...`, `https://...`, `coordinatordb+http://...`, `coordinatordb+https://...`).
+    pub fn connect(dsn: &str) -> Result<Self> {
+        let opts = parse_dsn(dsn)?;
+        Self::from_options(opts)
+    }
+
+    /// Creates a CoordinatorDB client from explicit [`Options`].
+    pub fn from_options(options: Options) -> Result<Self> {
+        let endpoints = options.resolve_endpoints()?;
+        let default_endpoint: Arc<str> = endpoints
+            .first()
+            .map(|e| e.base_url())
+            .unwrap_or_default()
+            .into();
         let http = HttpTransport::new(&options)?;
         let base: Arc<dyn Transport> = Arc::new(http);
-        let transport = if options.retry.max_retries > 0 {
+        let base_transport = if options.retry.max_retries > 0 {
             Arc::new(RetryTransport::new(base, options.retry.clone())) as Arc<dyn Transport>
         } else {
             base
         };
+        let transport = HookedTransport::wrap(
+            Arc::clone(&base_transport),
+            Arc::from(options.hooks.clone()),
+            default_endpoint.to_string(),
+            &options.path_prefix,
+            options.auth.is_configured(),
+        );
+        let closed = Arc::new(AtomicBool::new(false));
         Ok(Self {
+            base_transport,
             transport,
             options: Arc::new(options),
+            default_endpoint,
+            owns_transport: true,
+            root_closed: Arc::clone(&closed),
+            local_closed: closed,
         })
-    }
-
-    /// Opens a CoordinatorDB client from a canonical DSN string
-    /// (`coordinatordb://...`, `http://...`, `https://...`, `coordinatordb+http://...`, `coordinatordb+https://...`).
-    pub fn open_dsn(dsn: &str) -> Result<Self> {
-        let opts = parse_dsn(dsn)?;
-        Self::open(opts)
     }
 
     /// Creates a client backed by a custom or middleware-wrapped [`Transport`]
     /// (for OpenTelemetry tracing, metrics, logging, or unit-test mocks).
     pub fn with_transport(options: Options, transport: Arc<dyn Transport>) -> Result<Self> {
-        let _ = options.resolve_endpoints()?;
-        let transport = if options.retry.max_retries > 0 {
+        let endpoints = options.resolve_endpoints()?;
+        let default_endpoint: Arc<str> = endpoints
+            .first()
+            .map(|e| e.base_url())
+            .unwrap_or_default()
+            .into();
+        let base_transport = if options.retry.max_retries > 0 {
             Arc::new(RetryTransport::new(transport, options.retry.clone())) as Arc<dyn Transport>
         } else {
             transport
         };
+        let effective = HookedTransport::wrap(
+            Arc::clone(&base_transport),
+            Arc::from(options.hooks.clone()),
+            default_endpoint.to_string(),
+            &options.path_prefix,
+            options.auth.is_configured(),
+        );
+        let closed = Arc::new(AtomicBool::new(false));
         Ok(Self {
-            transport,
+            base_transport,
+            transport: effective,
             options: Arc::new(options),
+            default_endpoint,
+            owns_transport: true,
+            root_closed: Arc::clone(&closed),
+            local_closed: closed,
         })
     }
 
-    /// Returns a reference to the client's [`Options`].
-    pub fn options(&self) -> &Options {
+    // -------------------------------------------------------------------------
+    // Lifecycle, Health & Inspection (`CLIENT_CONTRACT.md` §9.1)
+    // -------------------------------------------------------------------------
+
+    /// Returns a reference to this client handle's [`Options`] configuration.
+    pub fn config(&self) -> &Options {
         &self.options
     }
 
-    /// Checks server reachability (`GET /ping`, or authenticated `GET /` when credentials are set).
+    /// Returns a reference to the underlying [`Transport`].
+    pub fn transport(&self) -> &Arc<dyn Transport> {
+        &self.transport
+    }
+
+    /// Returns `true` if this client handle (or its root transport owner) has been closed.
+    pub fn is_closed(&self) -> bool {
+        self.local_closed.load(Ordering::Acquire) || self.root_closed.load(Ordering::Acquire)
+    }
+
+    /// Closes transport resources on the root client and clears cached session pins.
+    ///
+    /// Calling `close()` on a scoped clone created by `with_*` marks only that scoped clone
+    /// closed and does NOT tear down the shared transport pool (`CLIENT_CONTRACT.md` §9.1).
+    pub async fn close(&self) -> Result<()> {
+        if !self.owns_transport {
+            self.local_closed.store(true, Ordering::Release);
+            return Ok(());
+        }
+        if self.root_closed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        self.base_transport.close().await
+    }
+
+    /// Checks server reachability (`GET /ping`, or authenticated `GET /` when credentials are set)
+    /// and returns a structured [`PingResult`].
     pub async fn ping(&self) -> Result<PingResult> {
-        self.ping_with_timeout(None).await
+        self.ensure_open()?;
+        self.transport.ping(self.options.query_timeout).await
     }
 
-    /// Checks server reachability with an optional explicit timeout.
-    pub async fn ping_with_timeout(&self, timeout: Option<Duration>) -> Result<PingResult> {
-        self.transport.ping(timeout).await
-    }
-
-    /// Queries `SELECT version()` and returns the CoordinatorDB server version string.
-    pub async fn server_version(&self) -> Result<String> {
-        self.query_scalar_with::<String>(
+    /// Executes `SELECT version()` and returns the CoordinatorDB server version string.
+    pub async fn version(&self) -> Result<String> {
+        self.query_with(
             "SELECT version()",
-            QueryOptions::default().read_only(true),
+            RequestOptions::default().read_only(true),
         )
+        .await?
+        .scalar::<String>()
         .await
     }
 
-    /// Executes a SQL statement (DDL/DML) and drains the response body, propagating mid-stream errors (`H-1`).
-    pub async fn exec(&self, sql: &str) -> Result<()> {
-        self.exec_with(sql, QueryOptions::default()).await
-    }
+    // -------------------------------------------------------------------------
+    // Immutable Scoped Modifiers (`CLIENT_CONTRACT.md` §9.1)
+    // -------------------------------------------------------------------------
 
-    /// Executes a SQL statement with [`QueryOptions`].
-    pub async fn exec_with(&self, sql: &str, opts: QueryOptions) -> Result<()> {
-        let bound_sql = bind_positional_args(sql, &opts.args)?;
-        let resp = self.send_execute(bound_sql, &opts).await?;
-        drain_stream_checked(resp.body).await
-    }
-
-    /// Executes a query and returns an O(1)-memory streaming [`Rows`] cursor.
-    pub async fn query(&self, sql: &str) -> Result<Rows> {
-        self.query_with(sql, QueryOptions::default()).await
-    }
-
-    /// Executes a query with [`QueryOptions`] and returns a streaming [`Rows`] cursor.
-    pub async fn query_with(&self, sql: &str, opts: QueryOptions) -> Result<Rows> {
-        let bound_sql = bind_positional_args(sql, &opts.args)?;
-        let prepared = prepare_for_tsv_with_types(&bound_sql);
-        let resp = self.send_execute(prepared, &opts).await?;
-        Rows::from_stream(resp.body, &resp.content_type, opts.raw_strings, None).await
-    }
-
-    /// Executes a query and collects all decoded [`Row`]s.
-    pub async fn query_all(&self, sql: &str) -> Result<Vec<Row>> {
-        self.query_all_with(sql, QueryOptions::default()).await
-    }
-
-    /// Executes a query with [`QueryOptions`] and collects all decoded [`Row`]s.
-    pub async fn query_all_with(&self, sql: &str, opts: QueryOptions) -> Result<Vec<Row>> {
-        let rows = self.query_with(sql, opts).await?;
-        rows.collect_all().await
-    }
-
-    /// Executes a query and returns column 0 of the first row.
-    pub async fn query_scalar<T: FromValue>(&self, sql: &str) -> Result<T> {
-        self.query_scalar_with(sql, QueryOptions::default()).await
-    }
-
-    /// Executes a query with [`QueryOptions`] and returns column 0 of the first row.
-    pub async fn query_scalar_with<T: FromValue>(
-        &self,
-        sql: &str,
-        opts: QueryOptions,
-    ) -> Result<T> {
-        let mut rows = self.query_with(sql, opts).await?;
-        let first = rows.next_row().await?;
-        rows.close().await;
-        match first {
-            Some(row) => row.get::<T>(0),
-            None => Err(Error::Decode("query returned no rows".to_string())),
+    fn scoped_clone(&self, opts: Options) -> Self {
+        let transport = HookedTransport::wrap(
+            Arc::clone(&self.base_transport),
+            Arc::from(opts.hooks.clone()),
+            self.default_endpoint.to_string(),
+            &opts.path_prefix,
+            opts.auth.is_configured(),
+        );
+        Self {
+            base_transport: Arc::clone(&self.base_transport),
+            transport,
+            options: Arc::new(opts),
+            default_endpoint: Arc::clone(&self.default_endpoint),
+            owns_transport: false,
+            root_closed: Arc::clone(&self.root_closed),
+            local_closed: Arc::new(AtomicBool::new(self.is_closed())),
         }
     }
 
-    /// Creates an O(1)-memory streaming [`Batch`] (`Format::SqlValues` default, or `Format::Tsv`).
-    pub fn prepare_batch(&self, insert_sql: &str, opts: BatchOptions) -> Result<Batch> {
+    /// Returns a new immutable [`Client`] scoped to `database`, sharing the same connection pool.
+    pub fn with_database(&self, database: impl Into<String>) -> Self {
+        let mut opts = (*self.options).clone();
+        opts.database = database.into();
+        self.scoped_clone(opts)
+    }
+
+    /// Returns a new immutable [`Client`] with read-only mode toggled, sharing the same connection pool.
+    pub fn with_read_only(&self, read_only: bool) -> Self {
+        let mut opts = (*self.options).clone();
+        opts.read_only = read_only;
+        self.scoped_clone(opts)
+    }
+
+    /// Returns a new immutable [`Client`] with per-request query timeout overridden, sharing the same connection pool.
+    pub fn with_timeout(&self, timeout: Duration) -> Self {
+        let mut opts = (*self.options).clone();
+        opts.query_timeout = if timeout.is_zero() {
+            None
+        } else {
+            Some(timeout)
+        };
+        self.scoped_clone(opts)
+    }
+
+    /// Returns a new immutable [`Client`] with additional/overridden headers merged case-insensitively,
+    /// sharing the same connection pool without mutating the parent client.
+    pub fn with_headers(
+        &self,
+        headers: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+    ) -> Self {
+        let mut opts = (*self.options).clone();
+        let mut extra = BTreeMap::new();
+        for (k, v) in headers {
+            extra.insert(k.into(), v.into());
+        }
+        opts.headers = merge_headers_case_insensitive([&opts.headers, &extra]);
+        self.scoped_clone(opts)
+    }
+
+    /// Returns a new immutable [`Client`] with a single header added/overridden case-insensitively,
+    /// sharing the same connection pool without mutating the parent client.
+    pub fn with_header(&self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.with_headers([(name, value)])
+    }
+
+    /// Returns a new immutable [`Client`] with lifecycle observability [`Hooks`] appended,
+    /// sharing the same connection pool without mutating the parent client.
+    pub fn with_hook(&self, hooks: Hooks) -> Self {
+        let mut opts = (*self.options).clone();
+        opts.hooks.push(hooks);
+        self.scoped_clone(opts)
+    }
+
+    /// Returns a new immutable [`Client`] with lossless raw binary string decoding toggled,
+    /// sharing the same connection pool without needing per-call [`RequestOptions`].
+    pub fn with_raw_strings(&self, raw_strings: bool) -> Self {
+        let mut opts = (*self.options).clone();
+        opts.raw_strings = raw_strings;
+        self.scoped_clone(opts)
+    }
+
+    // -------------------------------------------------------------------------
+    // Direct Execution Operations (`CLIENT_CONTRACT.md` §9.2)
+    // -------------------------------------------------------------------------
+
+    /// Executes a result-producing SQL query and returns an O(1)-memory streaming [`QueryResult`].
+    pub async fn query(&self, sql: &str) -> Result<QueryResult> {
+        self.query_with(sql, RequestOptions::default()).await
+    }
+
+    /// Executes a result-producing SQL query with [`RequestOptions`] and returns a streaming [`QueryResult`].
+    pub async fn query_with(&self, sql: &str, opts: RequestOptions) -> Result<QueryResult> {
+        self.ensure_open()?;
+        let start = Instant::now();
+        let bound_sql = bind_positional_args(sql, &opts.args)?;
+        let prepared = prepare_for_tsv_with_types(&bound_sql);
+        let resp = self.send_execute(prepared, &opts).await?;
+        let meta = ResponseMeta {
+            endpoint: resp.endpoint,
+            duration: start.elapsed(),
+            http_status: resp.status,
+            in_transaction: resp.in_transaction,
+        };
+        let raw_strings = opts.raw_strings.unwrap_or(self.options.raw_strings);
+        QueryResult::from_stream(resp.body, &resp.content_type, meta, raw_strings, None).await
+    }
+
+    /// Executes a DDL/DML SQL statement and drains the HTTP body to surface mid-stream errors.
+    pub async fn exec(&self, sql: &str) -> Result<ExecResult> {
+        self.exec_with(sql, RequestOptions::default()).await
+    }
+
+    /// Executes a DDL/DML SQL statement with [`RequestOptions`].
+    pub async fn exec_with(&self, sql: &str, opts: RequestOptions) -> Result<ExecResult> {
+        self.ensure_open()?;
+        let start = Instant::now();
+        let bound_sql = bind_positional_args(sql, &opts.args)?;
+        let resp = self.send_execute(bound_sql, &opts).await?;
+        let status = resp.status;
+        let endpoint = resp.endpoint;
+        let in_transaction = resp.in_transaction;
+        drain_stream_checked(resp.body).await?;
+        Ok(ExecResult::from_meta(ResponseMeta {
+            endpoint,
+            duration: start.elapsed(),
+            http_status: status,
+            in_transaction,
+        }))
+    }
+
+    /// Inserts structured rows or raw formatted bytes/streams into `table` (quoted via `quote_identifier`).
+    pub async fn insert(&self, table: &str, data: impl Into<InsertData>) -> Result<InsertResult> {
+        self.insert_with(table, data, InsertOptions::default())
+            .await
+    }
+
+    /// Inserts structured rows or raw formatted bytes/streams into `table` with [`InsertOptions`].
+    pub async fn insert_with(
+        &self,
+        table: &str,
+        data: impl Into<InsertData>,
+        opts: InsertOptions,
+    ) -> Result<InsertResult> {
+        self.ensure_open()?;
+        if self.options.read_only || opts.read_only.unwrap_or(false) {
+            return Err(Error::InvalidConfig(
+                "cannot execute insert in read-only mode".to_string(),
+            ));
+        }
+
+        match data.into() {
+            InsertData::Rows(rows) => {
+                if rows.is_empty() {
+                    return Ok(InsertResult::new(0, 0, ResponseMeta::default()));
+                }
+                let batch_opts = BatchOptions {
+                    columns: opts.columns,
+                    format: opts.format.unwrap_or(Format::SqlValues),
+                    batch_size: opts.batch_size.unwrap_or(1000),
+                    database: opts.database,
+                    headers: opts.headers,
+                    timeout: opts.timeout,
+                };
+                let mut batch = self.open_batch(table, true, batch_opts)?;
+                for row in &rows {
+                    batch.append(row).await?;
+                }
+                batch.send().await
+            }
+            InsertData::NamedRows(rows) => {
+                if rows.is_empty() {
+                    return Ok(InsertResult::new(0, 0, ResponseMeta::default()));
+                }
+                let columns = if opts.columns.is_empty() {
+                    rows[0].keys().cloned().collect()
+                } else {
+                    opts.columns
+                };
+                let batch_opts = BatchOptions {
+                    columns,
+                    format: opts.format.unwrap_or(Format::SqlValues),
+                    batch_size: opts.batch_size.unwrap_or(1000),
+                    database: opts.database,
+                    headers: opts.headers,
+                    timeout: opts.timeout,
+                };
+                let mut batch = self.open_batch(table, true, batch_opts)?;
+                for row in &rows {
+                    batch.append_named(row).await?;
+                }
+                batch.send().await
+            }
+            InsertData::Bytes(bytes) => {
+                let format = opts.format.ok_or_else(|| {
+                    Error::InvalidConfig(
+                        "InsertOptions::format is required when inserting raw bytes".to_string(),
+                    )
+                })?;
+                self.insert_raw_stream(table, format, bytes_to_byte_stream(bytes), opts)
+                    .await
+            }
+            InsertData::Stream(stream) => {
+                let format = opts.format.ok_or_else(|| {
+                    Error::InvalidConfig(
+                        "InsertOptions::format is required when inserting a raw ByteStream"
+                            .to_string(),
+                    )
+                })?;
+                self.insert_raw_stream(table, format, stream, opts).await
+            }
+        }
+    }
+
+    /// Opens an O(1)-memory streaming [`Batch`] (`Format::SqlValues` default, or `Format::Tsv`),
+    /// targeting either a table name (quoted via `quote_identifier`) or a full `INSERT INTO ...` statement.
+    pub fn batch(&self, target: &str, opts: BatchOptions) -> Result<Batch> {
+        self.open_batch(target, false, opts)
+    }
+
+    /// Executes `sql` in any supported CoordinatorDB output [`Format`] and returns a streaming [`ExportResult`].
+    pub async fn export(&self, sql: &str, format: Format) -> Result<ExportResult> {
+        self.export_with(sql, format, RequestOptions::default())
+            .await
+    }
+
+    /// Executes `sql` in any output [`Format`] with [`RequestOptions`] and returns a streaming [`ExportResult`].
+    pub async fn export_with(
+        &self,
+        sql: &str,
+        format: Format,
+        opts: RequestOptions,
+    ) -> Result<ExportResult> {
+        self.ensure_open()?;
+        if !format.is_output() {
+            return Err(Error::InvalidConfig(format!(
+                "format {} is not an output format",
+                format.as_str()
+            )));
+        }
+        let start = Instant::now();
+        let bound_sql = bind_positional_args(sql, &opts.args)?;
+        let prepared = prepare_for_format(&bound_sql, format);
+        let resp = self.send_execute(prepared, &opts).await?;
+        let meta = ResponseMeta {
+            endpoint: resp.endpoint,
+            duration: start.elapsed(),
+            http_status: resp.status,
+            in_transaction: resp.in_transaction,
+        };
+        Ok(ExportResult::new(resp.body, resp.content_type, meta, None))
+    }
+
+    // -------------------------------------------------------------------------
+    // Stateful Sessions & MVCC Transactions (`CLIENT_CONTRACT.md` §9.5)
+    // -------------------------------------------------------------------------
+
+    /// Opens a manual stateful HTTP [`Session`] (caller owns `session.close().await`).
+    pub fn open_session(&self, opts: SessionOptions) -> Result<Session> {
+        self.ensure_open()?;
+        Session::new(
+            Arc::clone(&self.transport),
+            self.options.database.clone(),
+            self.options.session_timeout_secs,
+            self.options.read_only,
+            self.options.raw_strings,
+            self.options.query_timeout,
+            &self.options.headers,
+            opts,
+        )
+    }
+
+    /// Runs a scoped closure inside a stateful HTTP [`Session`], ALWAYS closing the session
+    /// (`session_close=1`) upon return, error, or panic (`CLIENT_CONTRACT.md` §9.5).
+    pub async fn session<F, Fut, T>(&self, opts: SessionOptions, f: F) -> Result<T>
+    where
+        F: FnOnce(Session) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let sess = self.open_session(opts)?;
+        let mut guard = ScopedSessionGuard {
+            session: sess.clone(),
+            armed: true,
+        };
+        let res = f(sess.clone()).await;
+        guard.armed = false;
+        let close_res = sess.close().await;
+        match res {
+            Ok(val) => {
+                close_res?;
+                Ok(val)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Opens a manual interactive MVCC [`Tx`] (caller owns `tx.commit().await` / `tx.rollback().await`).
+    pub async fn begin_transaction(&self, mut opts: TxOptions) -> Result<Tx> {
+        if self.options.read_only {
+            opts.read_only = true;
+        }
+        let session = self.open_session(SessionOptions {
+            database: None,
+            timeout_secs: opts.session_timeout_secs,
+            headers: opts.headers.clone(),
+        })?;
+        Tx::begin(session, true, opts).await
+    }
+
+    /// Runs an interactive MVCC transaction closure with automatic `COMMIT` / `ROLLBACK`,
+    /// owned session cleanup, and optional `max_retries` on `TRANSACTION_CONFLICT` (`1110`).
+    pub async fn transaction<F, Fut, T>(&self, mut opts: TxOptions, f: F) -> Result<T>
+    where
+        F: FnMut(Tx) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        if self.options.read_only {
+            opts.read_only = true;
+        }
+        let session = self.open_session(SessionOptions {
+            database: None,
+            timeout_secs: opts.session_timeout_secs,
+            headers: opts.headers.clone(),
+        })?;
+        run_tx_on_session(session, true, opts, f).await
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal Helpers
+    // -------------------------------------------------------------------------
+
+    fn ensure_open(&self) -> Result<()> {
+        if self.is_closed() {
+            return Err(Error::Closed);
+        }
+        Ok(())
+    }
+
+    async fn insert_raw_stream(
+        &self,
+        table: &str,
+        format: Format,
+        body: ByteStream,
+        opts: InsertOptions,
+    ) -> Result<InsertResult> {
+        let start = Instant::now();
+        let insert_sql = build_table_insert_sql(table, &opts.columns)?;
+        let query = normalize_batch_insert_sql(&insert_sql, format)?;
+        let encoded_params = encode_params(&opts.params)?;
+        let headers = merge_headers_case_insensitive([&self.options.headers, &opts.headers]);
+        let req = InsertRequest {
+            database: opts
+                .database
+                .unwrap_or_else(|| self.options.database.clone()),
+            query,
+            params: encoded_params,
+            session: None,
+            timeout: opts.timeout.or(self.options.query_timeout),
+            headers,
+            body,
+        };
+        let resp = self.transport.insert(req).await?;
+        let meta = ResponseMeta {
+            endpoint: resp.endpoint,
+            duration: start.elapsed(),
+            http_status: resp.status,
+            in_transaction: resp.in_transaction,
+        };
+        Ok(InsertResult::new(0, 1, meta))
+    }
+
+    fn open_batch(&self, target: &str, force_table: bool, mut opts: BatchOptions) -> Result<Batch> {
+        self.ensure_open()?;
         if self.options.read_only {
             return Err(Error::InvalidConfig(
-                "cannot prepare_batch on a read-only client".to_string(),
+                "cannot open batch on a read-only client".to_string(),
             ));
         }
         let db = opts
             .database
             .clone()
             .unwrap_or_else(|| self.options.database.clone());
-        let headers = opts.headers.clone();
+        let headers = merge_headers_case_insensitive([&self.options.headers, &opts.headers]);
+        if opts.timeout.is_none() {
+            opts.timeout = self.options.query_timeout;
+        }
         Batch::new(
             Arc::clone(&self.transport),
             db,
-            insert_sql,
+            target,
+            force_table,
             opts,
             headers,
             None,
@@ -170,120 +584,14 @@ impl Client {
         )
     }
 
-    /// Exports query results in any of the 22 CoordinatorDB output formats as a streaming [`ExportStream`].
-    pub async fn export_stream(
-        &self,
-        sql: &str,
-        format: Format,
-        opts: QueryOptions,
-    ) -> Result<ExportStream> {
-        if !format.is_output() {
-            return Err(Error::InvalidConfig(format!(
-                "format {} is not an output format",
-                format.as_str()
-            )));
-        }
-        let bound_sql = bind_positional_args(sql, &opts.args)?;
-        let prepared = prepare_for_format(&bound_sql, format);
-        let resp = self.send_execute(prepared, &opts).await?;
-        Ok(ExportStream::new(resp.body, resp.content_type, None))
-    }
-
-    /// Exports query results in any output format and collects the bytes into a `Vec<u8>`.
-    pub async fn export_bytes(
-        &self,
-        sql: &str,
-        format: Format,
-        opts: QueryOptions,
-    ) -> Result<Vec<u8>> {
-        let stream = self.export_stream(sql, format, opts).await?;
-        stream.collect_bytes().await
-    }
-
-    /// Streams raw formatted bytes into `INSERT ... FORMAT <format>` (Parquet, Arrow, CSV, JSON Lines, TSV, etc.).
-    pub async fn insert_stream(
-        &self,
-        insert_sql: &str,
-        format: Format,
-        body: ByteStream,
-        opts: QueryOptions,
-    ) -> Result<()> {
-        if self.options.read_only || opts.read_only.unwrap_or(false) {
-            return Err(Error::InvalidConfig(
-                "cannot execute insert_stream in read-only mode".to_string(),
-            ));
-        }
-        let query = normalize_batch_insert_sql(insert_sql, format)?;
-        let encoded_params = encode_params(&opts.params)?;
-        let req = InsertRequest {
-            database: opts
-                .database
-                .unwrap_or_else(|| self.options.database.clone()),
-            query,
-            params: encoded_params,
-            session: None,
-            timeout: opts.timeout,
-            headers: opts.headers,
-            body,
-        };
-        let _ = self.transport.insert(req).await?;
-        Ok(())
-    }
-
-    /// Opens a stateful HTTP [`Session`] (`USE`, `SET`, `CREATE TEMPORARY TABLE`, `PREPARE`/`EXECUTE`, transactions).
-    pub fn new_session(&self, opts: SessionOptions) -> Result<Session> {
-        Session::new(
-            Arc::clone(&self.transport),
-            self.options.database.clone(),
-            self.options.session_timeout_secs,
-            self.options.read_only,
-            opts,
-        )
-    }
-
-    /// Starts an interactive MVCC transaction (`Tx`) backed by a dedicated owned session.
-    pub async fn begin_tx(&self, mut opts: TxOptions) -> Result<Tx> {
-        if self.options.read_only {
-            opts.read_only = true;
-        }
-        let session = self.new_session(SessionOptions {
-            database: None,
-            timeout_secs: opts.session_timeout_secs,
-            headers: opts.headers.clone(),
-        })?;
-        Tx::begin(session, true, opts).await
-    }
-
-    /// Runs an interactive MVCC transaction closure with automatic `COMMIT` / `ROLLBACK`,
-    /// session cleanup, and optional `max_retries` on `TRANSACTION_CONFLICT` (`1110`).
-    pub async fn tx<F, Fut, T>(&self, mut opts: TxOptions, f: F) -> Result<T>
-    where
-        F: FnMut(Tx) -> Fut,
-        Fut: std::future::Future<Output = Result<T>>,
-    {
-        if self.options.read_only {
-            opts.read_only = true;
-        }
-        let session = self.new_session(SessionOptions {
-            database: None,
-            timeout_secs: opts.session_timeout_secs,
-            headers: opts.headers.clone(),
-        })?;
-        run_tx_on_session(session, true, opts, f).await
-    }
-
-    /// Closes transport resources and clears cached session pins.
-    pub async fn close(&self) -> Result<()> {
-        self.transport.close().await
-    }
-
     async fn send_execute(
         &self,
         sql: String,
-        opts: &QueryOptions,
+        opts: &RequestOptions,
     ) -> Result<crate::transport::TransportResponse> {
         let encoded_params = encode_params(&opts.params)?;
         let read_only = self.options.read_only || opts.read_only.unwrap_or(false);
+        let headers = merge_headers_case_insensitive([&self.options.headers, &opts.headers]);
         let req = TransportRequest {
             database: opts
                 .database
@@ -293,9 +601,27 @@ impl Client {
             params: encoded_params,
             read_only,
             session: None,
-            timeout: opts.timeout,
-            headers: opts.headers.clone(),
+            timeout: opts.timeout.or(self.options.query_timeout),
+            headers,
         };
         self.transport.execute(req).await
+    }
+}
+
+struct ScopedSessionGuard {
+    session: Session,
+    armed: bool,
+}
+
+impl Drop for ScopedSessionGuard {
+    fn drop(&mut self) {
+        if self.armed && !self.session.is_closed() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let sess = self.session.clone();
+                handle.spawn(async move {
+                    let _ = sess.close().await;
+                });
+            }
+        }
     }
 }

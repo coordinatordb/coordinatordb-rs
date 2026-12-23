@@ -1,11 +1,20 @@
 //! Client configuration, canonical DSN parser, TLS/mTLS, retry, query, session, and transaction options.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
+
+use bytes::Bytes;
+use futures_core::Stream;
+use tokio::io::AsyncReadExt;
+use tokio::sync::mpsc;
 
 use crate::error::{Error, Result};
 use crate::format::Format;
+use crate::hooks::Hooks;
+use crate::tsv::ByteStream;
 use crate::types::Value;
 use crate::version::DEFAULT_USER_AGENT;
 
@@ -180,6 +189,9 @@ pub struct Options {
     pub session_timeout_secs: u64,
     /// When `true`, send queries via HTTP `GET` and start transactions with `BEGIN READ ONLY`.
     pub read_only: bool,
+    /// When `true`, decode `String`/`FixedString` columns as lossless raw `Value::Bytes` without
+    /// needing a per-call [`RequestOptions`].
+    pub raw_strings: bool,
     /// Reverse-proxy path prefix (normalized to `""` or `"/prefix"`).
     pub path_prefix: String,
     /// Custom `User-Agent` / client name (defaults to `coordinatordb-rs/<version>`).
@@ -188,6 +200,8 @@ pub struct Options {
     pub headers: BTreeMap<String, String>,
     /// Opt-in retry policy for safe read-only queries and `ping`.
     pub retry: RetryPolicy,
+    /// Lifecycle observability hooks invoked in registration order.
+    pub hooks: Vec<Hooks>,
 }
 
 impl Default for Options {
@@ -201,10 +215,12 @@ impl Default for Options {
             query_timeout: None,
             session_timeout_secs: DEFAULT_SESSION_TIMEOUT_SECS,
             read_only: false,
+            raw_strings: false,
             path_prefix: String::new(),
             client_name: DEFAULT_USER_AGENT.to_string(),
             headers: BTreeMap::new(),
             retry: RetryPolicy::default(),
+            hooks: Vec::new(),
         }
     }
 }
@@ -319,7 +335,38 @@ pub struct SessionOptions {
     pub headers: BTreeMap<String, String>,
 }
 
-/// Options for starting an interactive MVCC transaction (`begin_tx` / `tx`).
+impl SessionOptions {
+    /// Overrides the initial database for this session.
+    pub fn with_database(mut self, db: impl Into<String>) -> Self {
+        self.database = Some(db.into());
+        self
+    }
+
+    /// Overrides the server-side idle session timeout in seconds.
+    pub fn with_timeout_secs(mut self, secs: u64) -> Self {
+        self.timeout_secs = Some(secs);
+        self
+    }
+
+    /// Adds a header attached to every request in this session (including `session_close=1`).
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.insert(name.into(), value.into());
+        self
+    }
+
+    /// Merges multiple headers into this session's header map.
+    pub fn with_headers(
+        mut self,
+        headers: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+    ) -> Self {
+        for (k, v) in headers {
+            self.headers.insert(k.into(), v.into());
+        }
+        self
+    }
+}
+
+/// Options for starting an interactive MVCC transaction (`begin_transaction` / `transaction`).
 #[derive(Debug, Clone)]
 pub struct TxOptions {
     /// Start transaction with `BEGIN READ ONLY`.
@@ -328,13 +375,13 @@ pub struct TxOptions {
     pub isolation: IsolationLevel,
     /// Override session idle timeout for an owned session.
     pub session_timeout_secs: Option<u64>,
-    /// Callback-level retry count on `TRANSACTION_CONFLICT` (`1110`, HTTP `409`) inside `client.tx(...)`.
+    /// Callback-level retry count on `TRANSACTION_CONFLICT` (`1110`, HTTP `409`) inside `transaction(...)`.
     pub max_retries: u32,
     /// Base delay for conflict retry exponential backoff (default `25ms`).
     pub retry_base_delay: Duration,
     /// Max delay for conflict retry backoff (default `1s`).
     pub retry_max_delay: Duration,
-    /// Extra headers for an owned transaction session.
+    /// Extra headers for this transaction.
     pub headers: BTreeMap<String, String>,
 }
 
@@ -352,9 +399,35 @@ impl Default for TxOptions {
     }
 }
 
-/// Per-query execution options (`exec_with`, `query_with`, `export_stream`, `insert_stream`).
+impl TxOptions {
+    /// Toggles `BEGIN READ ONLY`.
+    pub fn read_only(mut self, ro: bool) -> Self {
+        self.read_only = ro;
+        self
+    }
+
+    /// Sets the requested [`IsolationLevel`].
+    pub fn with_isolation(mut self, isolation: IsolationLevel) -> Self {
+        self.isolation = isolation;
+        self
+    }
+
+    /// Sets callback-level retry count on `TRANSACTION_CONFLICT` (`1110`, HTTP `409`).
+    pub fn with_max_retries(mut self, retries: u32) -> Self {
+        self.max_retries = retries;
+        self
+    }
+
+    /// Adds a header for this transaction.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.insert(name.into(), value.into());
+        self
+    }
+}
+
+/// Per-request execution options (`query_with`, `exec_with`, `export_with`).
 #[derive(Debug, Clone, Default)]
-pub struct QueryOptions {
+pub struct RequestOptions {
     /// Override target database for stateless requests.
     pub database: Option<String>,
     /// Positional `?` arguments substituted client-side as safe CoordinatorDB SQL literals.
@@ -367,11 +440,17 @@ pub struct QueryOptions {
     pub timeout: Option<Duration>,
     /// Extra per-request HTTP headers.
     pub headers: BTreeMap<String, String>,
-    /// Preserve raw `Vec<u8>` bytes for `String`/`FixedString` columns (and inside composites).
-    pub raw_strings: bool,
+    /// Override lossless raw `Vec<u8>` decoding for `String`/`FixedString` columns (and inside composites).
+    pub raw_strings: Option<bool>,
 }
 
-impl QueryOptions {
+impl RequestOptions {
+    /// Convenience builder adding a single positional `?` argument.
+    pub fn with_arg(mut self, arg: impl Into<Value>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
     /// Convenience builder adding positional `?` arguments.
     pub fn with_args(mut self, args: impl IntoIterator<Item = Value>) -> Self {
         self.args.extend(args);
@@ -384,6 +463,46 @@ impl QueryOptions {
         self
     }
 
+    /// Convenience builder adding multiple named `param_<name>` parameters.
+    pub fn with_params(
+        mut self,
+        params: impl IntoIterator<Item = (impl Into<String>, impl Into<Value>)>,
+    ) -> Self {
+        for (k, v) in params {
+            self.params.insert(k.into(), v.into());
+        }
+        self
+    }
+
+    /// Convenience builder overriding the target database for stateless requests.
+    pub fn with_database(mut self, db: impl Into<String>) -> Self {
+        self.database = Some(db.into());
+        self
+    }
+
+    /// Convenience builder overriding the per-request timeout.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Convenience builder adding a per-request HTTP header.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.insert(name.into(), value.into());
+        self
+    }
+
+    /// Convenience builder adding multiple per-request HTTP headers.
+    pub fn with_headers(
+        mut self,
+        headers: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+    ) -> Self {
+        for (k, v) in headers {
+            self.headers.insert(k.into(), v.into());
+        }
+        self
+    }
+
     /// Convenience builder enabling read-only HTTP `GET` mode.
     pub fn read_only(mut self, ro: bool) -> Self {
         self.read_only = Some(ro);
@@ -392,14 +511,253 @@ impl QueryOptions {
 
     /// Convenience builder setting raw lossless binary string mode.
     pub fn raw_strings(mut self, raw: bool) -> Self {
-        self.raw_strings = raw;
+        self.raw_strings = Some(raw);
         self
     }
 }
 
-/// Options for streaming batch inserts (`prepare_batch`).
+/// Payload accepted by [`crate::Client::insert`], [`crate::Client::insert_with`], and [`crate::Executor::insert`].
+pub enum InsertData {
+    /// Positional row slices/vectors streamed in O(1) memory (`Format::SqlValues` default or `Format::Tsv`).
+    Rows(Vec<Vec<Value>>),
+    /// Named/keyed rows (`column_name -> Value`) streamed in O(1) memory.
+    NamedRows(Vec<BTreeMap<String, Value>>),
+    /// Pre-formatted raw bytes (requires an input [`Format`] in [`InsertOptions`]).
+    Bytes(Bytes),
+    /// O(1)-memory streaming raw formatted bytes (requires an input [`Format`] in [`InsertOptions`]).
+    Stream(ByteStream),
+}
+
+impl std::fmt::Debug for InsertData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rows(r) => f.debug_tuple("Rows").field(&r.len()).finish(),
+            Self::NamedRows(r) => f.debug_tuple("NamedRows").field(&r.len()).finish(),
+            Self::Bytes(b) => f.debug_tuple("Bytes").field(&b.len()).finish(),
+            Self::Stream(_) => f.write_str("Stream(<ByteStream>)"),
+        }
+    }
+}
+
+impl InsertData {
+    /// Builds row-based insert data from any nested iterable of [`Value`]s.
+    pub fn rows<R, I>(rows: I) -> Self
+    where
+        I: IntoIterator<Item = R>,
+        R: IntoIterator<Item = Value>,
+    {
+        Self::Rows(rows.into_iter().map(|r| r.into_iter().collect()).collect())
+    }
+
+    /// Builds named-row insert data from any iterable of `BTreeMap<String, Value>`.
+    pub fn named_rows(rows: impl IntoIterator<Item = BTreeMap<String, Value>>) -> Self {
+        Self::NamedRows(rows.into_iter().collect())
+    }
+
+    /// Builds raw pre-formatted byte payload insert data.
+    pub fn bytes(bytes: impl Into<Bytes>) -> Self {
+        Self::Bytes(bytes.into())
+    }
+
+    /// Builds streaming raw pre-formatted byte payload insert data.
+    pub fn stream(stream: ByteStream) -> Self {
+        Self::Stream(stream)
+    }
+
+    /// Opens a local file and streams its raw bytes in O(1) memory (64 KiB chunks) without
+    /// buffering the entire file. Pair with `InsertOptions::default().with_format(...)`.
+    pub async fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+        const FILE_CHUNK_BYTES: usize = 64 * 1024;
+        let mut file = tokio::fs::File::open(path).await?;
+        let (tx, rx) = mpsc::channel::<Result<Bytes>>(8);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; FILE_CHUNK_BYTES];
+            loop {
+                match file.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx
+                            .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(Error::Io(e))).await;
+                        break;
+                    }
+                }
+            }
+        });
+        struct RxStream(mpsc::Receiver<Result<Bytes>>);
+        impl Stream for RxStream {
+            type Item = Result<Bytes>;
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                self.0.poll_recv(cx)
+            }
+        }
+        Ok(Self::Stream(Box::pin(RxStream(rx))))
+    }
+}
+
+impl From<Vec<Vec<Value>>> for InsertData {
+    fn from(rows: Vec<Vec<Value>>) -> Self {
+        Self::Rows(rows)
+    }
+}
+
+impl From<&[Vec<Value>]> for InsertData {
+    fn from(rows: &[Vec<Value>]) -> Self {
+        Self::Rows(rows.to_vec())
+    }
+}
+
+impl<const N: usize> From<[Vec<Value>; N]> for InsertData {
+    fn from(rows: [Vec<Value>; N]) -> Self {
+        Self::Rows(rows.into_iter().collect())
+    }
+}
+
+impl From<&[&[Value]]> for InsertData {
+    fn from(rows: &[&[Value]]) -> Self {
+        Self::Rows(rows.iter().map(|r| r.to_vec()).collect())
+    }
+}
+
+impl From<Vec<BTreeMap<String, Value>>> for InsertData {
+    fn from(rows: Vec<BTreeMap<String, Value>>) -> Self {
+        Self::NamedRows(rows)
+    }
+}
+
+impl From<Bytes> for InsertData {
+    fn from(bytes: Bytes) -> Self {
+        Self::Bytes(bytes)
+    }
+}
+
+impl From<Vec<u8>> for InsertData {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Bytes(Bytes::from(bytes))
+    }
+}
+
+impl From<&[u8]> for InsertData {
+    fn from(bytes: &[u8]) -> Self {
+        Self::Bytes(Bytes::copy_from_slice(bytes))
+    }
+}
+
+impl From<String> for InsertData {
+    fn from(text: String) -> Self {
+        Self::Bytes(Bytes::from(text.into_bytes()))
+    }
+}
+
+impl From<&str> for InsertData {
+    fn from(text: &str) -> Self {
+        Self::Bytes(Bytes::copy_from_slice(text.as_bytes()))
+    }
+}
+
+impl From<ByteStream> for InsertData {
+    fn from(stream: ByteStream) -> Self {
+        Self::Stream(stream)
+    }
+}
+
+/// Options for [`crate::Client::insert_with`] and [`crate::Executor::insert_with`].
+#[derive(Debug, Clone, Default)]
+pub struct InsertOptions {
+    /// Optional explicit column list (safely quoted via `quote_identifier`).
+    pub columns: Vec<String>,
+    /// Wire input format (`Format::SqlValues` by default for rows; required for raw bytes/streams).
+    pub format: Option<Format>,
+    /// Optional row flush threshold for row-based streaming inserts (default `1000`).
+    pub batch_size: Option<usize>,
+    /// Override target database for stateless inserts.
+    pub database: Option<String>,
+    /// Named SQL bind parameters sent as `param_<name>` HTTP query parameters.
+    pub params: BTreeMap<String, Value>,
+    /// Override read-only mode (if `Some(true)`, rejected explicitly as `InvalidConfig`).
+    pub read_only: Option<bool>,
+    /// Override per-request timeout.
+    pub timeout: Option<Duration>,
+    /// Extra per-request HTTP headers.
+    pub headers: BTreeMap<String, String>,
+}
+
+impl InsertOptions {
+    /// Sets explicit target column names (quoted safely via `quote_identifier`).
+    pub fn with_columns(mut self, cols: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.columns = cols.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the input wire [`Format`] (e.g. `Format::Parquet`, `Format::JsonLines`, `Format::Csv`, `Format::Tsv`, `Format::SqlValues`).
+    pub fn with_format(mut self, format: Format) -> Self {
+        self.format = Some(format);
+        self
+    }
+
+    /// Sets the flush threshold in rows for row-based streaming inserts.
+    pub fn with_batch_size(mut self, batch_size: usize) -> Self {
+        self.batch_size = Some(batch_size);
+        self
+    }
+
+    /// Overrides the target database for stateless inserts.
+    pub fn with_database(mut self, db: impl Into<String>) -> Self {
+        self.database = Some(db.into());
+        self
+    }
+
+    /// Adds a named `param_<name>` parameter.
+    pub fn with_param(mut self, name: impl Into<String>, value: impl Into<Value>) -> Self {
+        self.params.insert(name.into(), value.into());
+        self
+    }
+
+    /// Overrides the per-request timeout.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Adds a per-request HTTP header.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.insert(name.into(), value.into());
+        self
+    }
+
+    /// Adds multiple per-request HTTP headers.
+    pub fn with_headers(
+        mut self,
+        headers: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+    ) -> Self {
+        for (k, v) in headers {
+            self.headers.insert(k.into(), v.into());
+        }
+        self
+    }
+
+    /// Sets read-only flag override.
+    pub fn read_only(mut self, ro: bool) -> Self {
+        self.read_only = Some(ro);
+        self
+    }
+}
+
+/// Options for streaming batch inserts (`batch(target, BatchOptions)`).
 #[derive(Debug, Clone)]
 pub struct BatchOptions {
+    /// Optional explicit column list when targeting a table name (safely quoted via `quote_identifier`).
+    pub columns: Vec<String>,
     /// Wire format for streaming rows (`Format::SqlValues` by default; also supports `Format::Tsv`).
     pub format: Format,
     /// Optional flush threshold in rows (for streaming chunking).
@@ -415,12 +773,51 @@ pub struct BatchOptions {
 impl Default for BatchOptions {
     fn default() -> Self {
         Self {
+            columns: Vec::new(),
             format: Format::SqlValues,
             batch_size: 1000,
             database: None,
             headers: BTreeMap::new(),
             timeout: None,
         }
+    }
+}
+
+impl BatchOptions {
+    /// Sets explicit target column names (quoted via `quote_identifier`).
+    pub fn with_columns(mut self, cols: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.columns = cols.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the wire format (`Format::SqlValues` or `Format::Tsv`).
+    pub fn with_format(mut self, format: Format) -> Self {
+        self.format = format;
+        self
+    }
+
+    /// Sets the row flush threshold.
+    pub fn with_batch_size(mut self, batch_size: usize) -> Self {
+        self.batch_size = batch_size;
+        self
+    }
+
+    /// Overrides the target database for stateless batches.
+    pub fn with_database(mut self, db: impl Into<String>) -> Self {
+        self.database = Some(db.into());
+        self
+    }
+
+    /// Overrides the timeout for this batch.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Adds a header for this batch request.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.insert(name.into(), value.into());
+        self
     }
 }
 

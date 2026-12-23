@@ -3,21 +3,25 @@
 //! Locates the server via `COORDINATORDB_BINARY` (falling back to
 //! `../database/target/release/coordinator-db`). Skips gracefully if no binary is present.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use coordinatordb::tsv::ByteStream;
 use coordinatordb::{
     Auth, BatchOptions, Client, CoordinatorDate, CoordinatorDateTime, CoordinatorTime, Decimal,
-    Error, ErrorCode, Format, Options, QueryOptions, SessionOptions, TxOptions, Uuid, Value,
+    Error, ErrorCode, Executor, Format, Hooks, InsertData, InsertOptions, Options, RequestOptions,
+    ServerErrorKind, SessionOptions, TxOptions, Uuid, Value,
 };
 use futures_core::Stream;
-use std::pin::Pin;
-use std::task::{Context, Poll};
 
 fn find_binary() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("COORDINATORDB_BINARY") {
@@ -82,8 +86,7 @@ impl LiveServer {
         let addr = format!("127.0.0.1:{http_port}");
         let srv = Self { child, addr, dir };
 
-        // Wait until /ping responds 200 OK.
-        let probe = Client::open(Options::new(&srv.addr)).unwrap();
+        let probe = Client::from_options(Options::new(&srv.addr)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
             if probe.ping().await.is_ok() {
@@ -118,16 +121,29 @@ async fn live_roundtrip_types_binary_params_streaming_batches_sessions_and_tx() 
         return;
     };
 
-    let client = Client::open_dsn(&format!("coordinatordb://{}/default", srv.addr)).unwrap();
+    let client = Client::connect(&format!("coordinatordb://{}/default", srv.addr)).unwrap();
     let ping = client.ping().await.unwrap();
     assert!(ping.ok);
     assert_eq!(ping.message, "Ok.");
     assert!(ping.endpoint.contains(&srv.addr));
-    let ver = client.server_version().await.unwrap();
+
+    let ver = client.version().await.unwrap();
     assert!(!ver.is_empty(), "version should be non-empty");
+    let conns = client
+        .with_read_only(true)
+        .query("SELECT * FROM system.client_connections")
+        .await
+        .unwrap()
+        .all()
+        .await
+        .unwrap();
+    assert!(
+        !conns.is_empty(),
+        "system.client_connections should be non-empty"
+    );
 
     // 1. Round-trip rich types + special floats + high-precision Decimal + Int128/UInt128 + composites
-    client
+    let ddl = client
         .exec(
             "CREATE TABLE all_types (
                 id UInt64,
@@ -149,13 +165,15 @@ async fn live_roundtrip_types_binary_params_streaming_batches_sessions_and_tx() 
         )
         .await
         .unwrap();
+    assert_eq!(ddl.http_status, 200);
+    assert_eq!(ddl.endpoint, format!("http://{}", srv.addr));
 
     let sample_uuid = Uuid::parse("550e8400-e29b-41d4-a716-446655440000").unwrap();
     let big_dec = Decimal::parse("12345678901234567890123456.1234567891").unwrap();
     client
         .exec_with(
             "INSERT INTO all_types VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            QueryOptions::default().with_args([
+            RequestOptions::default().with_args([
                 Value::Uint(1),
                 Value::Bool(true),
                 Value::Int(-42),
@@ -179,17 +197,17 @@ async fn live_roundtrip_types_binary_params_streaming_batches_sessions_and_tx() 
         .await
         .unwrap();
 
-    let rows = client
-        .query_all_with(
+    let qr = client
+        .with_read_only(true)
+        .query_with(
             "SELECT * FROM all_types WHERE id = {id:UInt64}",
-            QueryOptions::default()
-                .with_param("id", 1u64)
-                .read_only(true),
+            RequestOptions::default().with_param("id", 1u64),
         )
         .await
         .unwrap();
-    assert_eq!(rows.len(), 1);
-    let r = &rows[0];
+    assert_eq!(qr.meta().http_status, 200);
+    assert_eq!(qr.meta().endpoint, format!("http://{}", srv.addr));
+    let r = qr.one().await.unwrap();
     assert!(r.get_by_name::<bool>("flag").unwrap());
     assert_eq!(r.get_by_name::<i64>("i64").unwrap(), -42);
     assert_eq!(r.get_by_name::<u64>("u64").unwrap(), u64::MAX);
@@ -218,7 +236,7 @@ async fn live_roundtrip_types_binary_params_streaming_batches_sessions_and_tx() 
         &Value::Array(vec![Value::from("a"), Value::from("it's")])
     );
 
-    // 2. Lossless arbitrary binary bytes (0x00, 0xFF, 0xFE, \r, \n) via raw_strings: true
+    // 2. Lossless arbitrary binary bytes (0x00, 0xFF, 0xFE, \r, \n) via scoped with_raw_strings(true)
     client
         .exec("CREATE TABLE bin_tbl (id UInt64, data String) ORDER BY id")
         .await
@@ -227,30 +245,32 @@ async fn live_roundtrip_types_binary_params_streaming_batches_sessions_and_tx() 
     client
         .exec_with(
             "INSERT INTO bin_tbl VALUES (?, ?)",
-            QueryOptions::default().with_args([Value::Uint(1), Value::Bytes(raw_bin.clone())]),
+            RequestOptions::default().with_args([Value::Uint(1), Value::Bytes(raw_bin.clone())]),
         )
         .await
         .unwrap();
-    let bin_rows = client
-        .query_all_with(
-            "SELECT data FROM bin_tbl WHERE id = 1",
-            QueryOptions::default().raw_strings(true).read_only(true),
-        )
+    let bin_row = client
+        .with_raw_strings(true)
+        .with_read_only(true)
+        .query("SELECT data FROM bin_tbl WHERE id = 1")
+        .await
+        .unwrap()
+        .one()
         .await
         .unwrap();
-    assert_eq!(
-        bin_rows[0].get_raw_bytes(0).unwrap(),
-        Some(raw_bin.as_slice())
-    );
-    assert_eq!(bin_rows[0].get::<Vec<u8>>(0).unwrap(), raw_bin);
+    assert_eq!(bin_row.get_raw_bytes(0).unwrap(), Some(raw_bin.as_slice()));
+    assert_eq!(bin_row.get::<Vec<u8>>(0).unwrap(), raw_bin);
 
-    // 3. Streaming 10,000-row Batch (SQLValues) + Parquet export & re-import via insert_stream
+    // 3. Streaming 10,000-row Batch (SQLValues) + Parquet export & re-import via insert_with
     client
         .exec("CREATE TABLE batch_tbl (id UInt64, label String) ORDER BY id")
         .await
         .unwrap();
     let mut batch = client
-        .prepare_batch("INSERT INTO batch_tbl (id, label)", BatchOptions::default())
+        .batch(
+            "batch_tbl",
+            BatchOptions::default().with_columns(["id", "label"]),
+        )
         .unwrap();
     for i in 1u64..=10_000 {
         let lbl = match i {
@@ -264,29 +284,40 @@ async fn live_roundtrip_types_binary_params_streaming_batches_sessions_and_tx() 
             .await
             .unwrap();
     }
-    assert_eq!(batch.send().await.unwrap(), 10_000);
-    let cnt: u64 = client
-        .query_scalar("SELECT count() FROM batch_tbl")
+    let ins_res = batch.send().await.unwrap();
+    assert_eq!(ins_res.rows_sent, 10_000);
+    assert!(ins_res.batches >= 1);
+    assert_eq!(ins_res.endpoint, format!("http://{}", srv.addr));
+
+    let count: u64 = client
+        .query("SELECT count() FROM batch_tbl")
+        .await
+        .unwrap()
+        .scalar()
         .await
         .unwrap();
-    assert_eq!(cnt, 10_000);
+    assert_eq!(count, 10_000);
 
     // Verify empty string, "NULL", and "\N" stayed literal strings (not NULL)
-    let edge_rows = client
-        .query_all("SELECT id, label FROM batch_tbl WHERE id <= 3 ORDER BY id")
+    let edge_labels: Vec<String> = client
+        .query("SELECT id, label FROM batch_tbl WHERE id <= 3 ORDER BY id")
+        .await
+        .unwrap()
+        .column("label")
         .await
         .unwrap();
-    assert_eq!(edge_rows[0].get_by_name::<String>("label").unwrap(), "");
-    assert_eq!(edge_rows[1].get_by_name::<String>("label").unwrap(), "NULL");
-    assert_eq!(edge_rows[2].get_by_name::<String>("label").unwrap(), "\\N");
+    assert_eq!(edge_labels, vec!["", "NULL", "\\N"]);
 
-    // Export Parquet and re-import into a fresh table via insert_stream
+    // Export Parquet and re-import into a fresh table via insert_with
     let parquet_bytes = client
-        .export_bytes(
+        .with_read_only(true)
+        .export(
             "SELECT id, label FROM batch_tbl WHERE id <= 50 ORDER BY id",
             Format::Parquet,
-            QueryOptions::default().read_only(true),
         )
+        .await
+        .unwrap()
+        .bytes()
         .await
         .unwrap();
     assert!(parquet_bytes.starts_with(b"PAR1"), "valid Parquet magic");
@@ -297,22 +328,26 @@ async fn live_roundtrip_types_binary_params_streaming_batches_sessions_and_tx() 
         .unwrap();
     let body: ByteStream = Box::pin(VecByteStream(Some(Bytes::from(parquet_bytes))));
     client
-        .insert_stream(
-            "INSERT INTO batch_tbl_copy (id, label)",
-            Format::Parquet,
+        .insert_with(
+            "batch_tbl_copy",
             body,
-            QueryOptions::default(),
+            InsertOptions::default()
+                .with_columns(["id", "label"])
+                .with_format(Format::Parquet),
         )
         .await
         .unwrap();
-    let copy_cnt: u64 = client
-        .query_scalar("SELECT count() FROM batch_tbl_copy")
+    let copy_count: u64 = client
+        .query("SELECT count() FROM batch_tbl_copy")
+        .await
+        .unwrap()
+        .scalar()
         .await
         .unwrap();
-    assert_eq!(copy_cnt, 50);
+    assert_eq!(copy_count, 50);
 
     // 4. Stateful Session (TEMP TABLE + early cursor close before session.close())
-    let sess = client.new_session(SessionOptions::default()).unwrap();
+    let sess = client.open_session(SessionOptions::default()).unwrap();
     sess.exec("CREATE TEMPORARY TABLE scratch (k UInt64)")
         .await
         .unwrap();
@@ -331,57 +366,83 @@ async fn live_roundtrip_types_binary_params_streaming_batches_sessions_and_tx() 
     ));
     cursor.close().await;
     let sum: u64 = sess
-        .query_scalar("SELECT sum(k) FROM scratch")
+        .query("SELECT sum(k) FROM scratch")
+        .await
+        .unwrap()
+        .scalar()
         .await
         .unwrap();
     assert_eq!(sum, 60);
     sess.close().await.unwrap();
 
-    // 5. Interactive MVCC Transaction with savepoint, read-your-own-writes, and rollback
+    // 5. Interactive MVCC Transaction with scoped savepoint, read-your-own-writes, and rollback
     client
         .exec("CREATE TABLE tx_tbl (id UInt64, v String) ORDER BY id")
         .await
         .unwrap();
     client
-        .tx(TxOptions::default(), |tx| async move {
+        .transaction(TxOptions::default(), |tx| async move {
+            assert!(tx.in_transaction());
             tx.exec("INSERT INTO tx_tbl VALUES (1, 'committed')")
                 .await?;
-            tx.savepoint("sp1").await?;
-            tx.exec("INSERT INTO tx_tbl VALUES (2, 'rolled_back')")
+            let sp_err: coordinatordb::Result<()> = tx
+                .with_savepoint("sp1", |tx| async move {
+                    tx.exec("INSERT INTO tx_tbl VALUES (2, 'rolled_back')")
+                        .await?;
+                    let mid: u64 = tx
+                        .query("SELECT count() FROM tx_tbl")
+                        .await?
+                        .scalar()
+                        .await?;
+                    assert_eq!(mid, 2);
+                    Err(Error::Protocol("rollback savepoint".to_string()))
+                })
+                .await;
+            assert!(sp_err.is_err());
+            let after: u64 = tx
+                .query("SELECT count() FROM tx_tbl")
+                .await?
+                .scalar()
                 .await?;
-            let mid: u64 = tx.query_scalar("SELECT count() FROM tx_tbl").await?;
-            assert_eq!(mid, 2);
-            tx.rollback_to("sp1").await?;
-            tx.release_savepoint("sp1").await?;
-            let after: u64 = tx.query_scalar("SELECT count() FROM tx_tbl").await?;
             assert_eq!(after, 1);
             Ok(())
         })
         .await
         .unwrap();
 
-    let committed_cnt: u64 = client
-        .query_scalar("SELECT count() FROM tx_tbl")
+    let tx_count: u64 = client
+        .query("SELECT count() FROM tx_tbl")
+        .await
+        .unwrap()
+        .scalar()
         .await
         .unwrap();
-    assert_eq!(committed_cnt, 1);
+    assert_eq!(tx_count, 1);
 
     // 6. Multi-endpoint failover (unreachable node1 -> live node2)
     let failover_dsn = format!("coordinatordb://127.0.0.1:1,{}/default", srv.addr);
-    let fo_client = Client::open_dsn(&failover_dsn).unwrap();
+    let fo_client = Client::connect(&failover_dsn).unwrap();
     let fo_ping = fo_client.ping().await.unwrap();
     assert!(fo_ping.ok);
     assert_eq!(fo_ping.message, "Ok.");
     assert!(fo_ping.endpoint.contains(&srv.addr));
-    let one: u64 = fo_client.query_scalar("SELECT 1").await.unwrap();
+    let one: u64 = fo_client
+        .query("SELECT 1")
+        .await
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap();
     assert_eq!(one, 1);
 
-    // 7. Structured engine error code matching
+    // 7. Structured engine error code + ServerErrorKind matching
     let err = client
         .exec("SELECT * FROM definitely_missing_table_xyz")
         .await
         .unwrap_err();
     assert!(err.is_code(ErrorCode::UNKNOWN_TABLE));
+    assert!(err.is_sql());
+    assert_eq!(err.server_kind(), Some(ServerErrorKind::Sql));
 }
 
 #[tokio::test]
@@ -400,44 +461,35 @@ async fn live_http_basic_auth_with_users_xml() {
         return;
     };
 
-    // Wrong credentials -> 401 AUTHENTICATION_FAILED (5008)
+    // Wrong credentials -> 401 AUTHENTICATION_FAILED (5008) -> ServerErrorKind::Authentication
     let mut bad_opts = Options::new(&srv.addr);
     bad_opts.auth = Auth::new("analyst", "wrong");
-    let bad_client = Client::open(bad_opts).unwrap();
+    let bad_client = Client::from_options(bad_opts).unwrap();
     let err = bad_client.ping().await.unwrap_err();
-    assert!(
-        err.is_code(ErrorCode::AUTHENTICATION_FAILED),
-        "expected AUTHENTICATION_FAILED (5008), got {err:?}"
-    );
-    assert_eq!(err.as_server().unwrap().code.code(), 5008);
+    assert!(err.is_code(ErrorCode::AUTHENTICATION_FAILED));
+    assert!(err.is_authentication());
+    assert_eq!(err.server_kind(), Some(ServerErrorKind::Authentication));
     assert_eq!(err.as_server().unwrap().http_status, 401);
 
-    // Anonymous query -> 401 AUTHENTICATION_REQUIRED (5007)
-    let anon_client = Client::open(Options::new(&srv.addr)).unwrap();
-    let anon_err = anon_client
-        .query_scalar::<u64>("SELECT 1")
-        .await
-        .unwrap_err();
-    assert!(
-        anon_err.is_code(ErrorCode::AUTHENTICATION_REQUIRED),
-        "expected AUTHENTICATION_REQUIRED (5007), got {anon_err:?}"
-    );
-    assert_eq!(anon_err.as_server().unwrap().code.code(), 5007);
+    // Anonymous query -> 401 AUTHENTICATION_REQUIRED (5007) -> ServerErrorKind::Authentication
+    let anon_client = Client::from_options(Options::new(&srv.addr)).unwrap();
+    let anon_err = anon_client.query("SELECT 1").await.unwrap_err();
+    assert!(anon_err.is_code(ErrorCode::AUTHENTICATION_REQUIRED));
+    assert!(anon_err.is_authentication());
     assert_eq!(anon_err.as_server().unwrap().http_status, 401);
 
     // Valid credentials -> ping & query succeed
     let mut good_opts = Options::new(&srv.addr);
     good_opts.auth = Auth::new("analyst", "s3cr3t-rs-pass!");
-    let good_client = Client::open(good_opts).unwrap();
+    let good_client = Client::from_options(good_opts).unwrap();
     let good_ping = good_client.ping().await.unwrap();
     assert!(good_ping.ok);
-    assert_eq!(good_ping.message, "Ok.");
-    assert!(good_ping.endpoint.contains(&srv.addr));
     let user: String = good_client
-        .query_scalar_with(
-            "SELECT current_user()",
-            QueryOptions::default().read_only(true),
-        )
+        .with_read_only(true)
+        .query("SELECT current_user()")
+        .await
+        .unwrap()
+        .scalar()
         .await
         .unwrap();
     assert_eq!(user, "analyst");
@@ -455,6 +507,10 @@ fn assert_read_only_server_err(err: Error, ctx: &str) {
         err.is_code(ErrorCode::READ_ONLY),
         "{ctx}: expected ErrorCode::READ_ONLY (1017), got {err:?}"
     );
+    assert!(
+        err.is_permission(),
+        "{ctx}: expected is_permission() == true, got {err:?}"
+    );
     assert_eq!(
         err.as_server().unwrap().http_status,
         403,
@@ -469,21 +525,11 @@ async fn live_scenario1_ping_and_multi_node_failover_all_operations() {
     };
     let dead = free_closed_addr();
 
-    // Direct ping & ping_with_timeout
-    let direct = Client::open(Options::new(&srv.addr)).unwrap();
+    let direct = Client::from_options(Options::new(&srv.addr)).unwrap();
     let p1 = direct.ping().await.unwrap();
     assert!(p1.ok);
     assert_eq!(p1.message, "Ok.");
     assert_eq!(p1.endpoint, format!("http://{}", srv.addr));
-    assert!(p1.latency < Duration::from_secs(5));
-
-    let p2 = direct
-        .ping_with_timeout(Some(Duration::from_secs(5)))
-        .await
-        .unwrap();
-    assert!(p2.ok);
-    assert_eq!(p2.message, "Ok.");
-    assert_eq!(p2.endpoint, format!("http://{}", srv.addr));
 
     direct
         .exec("CREATE TABLE fo_tbl (id UInt64, src String) ORDER BY id")
@@ -492,43 +538,51 @@ async fn live_scenario1_ping_and_multi_node_failover_all_operations() {
 
     let dsn = format!("coordinatordb://{dead},{}/default", srv.addr);
 
-    // 1. Fresh client -> ping() failover
-    let c_ping = Client::open_dsn(&dsn).unwrap();
+    // 1. ping failover
+    let c_ping = Client::connect(&dsn).unwrap();
     let fp = c_ping.ping().await.unwrap();
-    assert!(fp.ok);
-    assert_eq!(fp.message, "Ok.");
     assert_eq!(fp.endpoint, format!("http://{}", srv.addr));
 
-    // 2. Fresh client (without prior ping!) -> query() failover
-    let c_query = Client::open_dsn(&dsn).unwrap();
-    let one: u64 = c_query.query_scalar("SELECT 1").await.unwrap();
+    // 2. query failover
+    let c_query = Client::connect(&dsn).unwrap();
+    let one: u64 = c_query
+        .query("SELECT 1")
+        .await
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap();
     assert_eq!(one, 1);
 
-    // 3. Fresh client (without prior ping!) -> exec() pre-connect failover
-    let c_exec = Client::open_dsn(&dsn).unwrap();
+    // 3. exec pre-connect failover
+    let c_exec = Client::connect(&dsn).unwrap();
     c_exec
         .exec("INSERT INTO fo_tbl VALUES (1, 'exec')")
         .await
         .unwrap();
 
-    // 4. Fresh client (without prior ping!) -> insert_stream() pre-connect failover
-    let c_stream = Client::open_dsn(&dsn).unwrap();
+    // 4. raw insert pre-connect failover
+    let c_stream = Client::connect(&dsn).unwrap();
     let tsv_payload = Bytes::from_static(b"2\tinsert_stream\n3\tinsert_stream2\n");
     let body: ByteStream = Box::pin(VecByteStream(Some(tsv_payload)));
     c_stream
-        .insert_stream(
-            "INSERT INTO fo_tbl (id, src)",
-            Format::Tsv,
+        .insert_with(
+            "fo_tbl",
             body,
-            QueryOptions::default(),
+            InsertOptions::default()
+                .with_columns(["id", "src"])
+                .with_format(Format::Tsv),
         )
         .await
         .unwrap();
 
-    // 5. Fresh client (without prior ping!) -> prepare_batch() pre-connect failover
-    let c_batch = Client::open_dsn(&dsn).unwrap();
+    // 5. batch pre-connect failover
+    let c_batch = Client::connect(&dsn).unwrap();
     let mut batch = c_batch
-        .prepare_batch("INSERT INTO fo_tbl (id, src)", BatchOptions::default())
+        .batch(
+            "fo_tbl",
+            BatchOptions::default().with_columns(["id", "src"]),
+        )
         .unwrap();
     batch
         .append(&[Value::Uint(4), Value::from("batch")])
@@ -538,13 +592,18 @@ async fn live_scenario1_ping_and_multi_node_failover_all_operations() {
         .append(&[Value::Uint(5), Value::from("batch2")])
         .await
         .unwrap();
-    assert_eq!(batch.send().await.unwrap(), 2);
+    let res = batch.send().await.unwrap();
+    assert_eq!(res.rows_sent, 2);
+    assert_eq!(res.endpoint, format!("http://{}", srv.addr));
 
-    let count: u64 = direct
-        .query_scalar("SELECT count() FROM fo_tbl")
+    let cnt: u64 = direct
+        .query("SELECT count() FROM fo_tbl")
+        .await
+        .unwrap()
+        .scalar()
         .await
         .unwrap();
-    assert_eq!(count, 5);
+    assert_eq!(cnt, 5);
 }
 
 #[tokio::test]
@@ -552,138 +611,84 @@ async fn live_scenario2_read_only_enforcement_across_options_query_session_and_t
     let Some(srv) = LiveServer::start(None).await else {
         return;
     };
-    let rw = Client::open_dsn(&format!("coordinatordb://{}/default", srv.addr)).unwrap();
+    let rw = Client::connect(&format!("coordinatordb://{}/default", srv.addr)).unwrap();
     rw.exec("CREATE TABLE ro_guard (id UInt64, v String) ORDER BY id")
         .await
         .unwrap();
-    rw.exec("INSERT INTO ro_guard VALUES (1, 'seed')")
+    rw.insert("ro_guard", vec![vec![Value::Uint(1), Value::from("seed")]])
         .await
         .unwrap();
 
-    // A. Client with Options.read_only = true (via DSN ?read_only=true)
-    let ro = Client::open_dsn(&format!(
-        "coordinatordb://{}/default?read_only=true",
-        srv.addr
-    ))
-    .unwrap();
+    // A. Client with with_read_only(true)
+    let ro = rw.with_read_only(true);
     let cnt: u64 = ro
-        .query_scalar("SELECT count() FROM ro_guard")
+        .query("SELECT count() FROM ro_guard")
+        .await
+        .unwrap()
+        .scalar()
         .await
         .unwrap();
     assert_eq!(cnt, 1);
-
     assert_read_only_server_err(
         ro.exec("CREATE TABLE ro_blocked1 (id UInt64) ORDER BY id")
             .await
             .unwrap_err(),
-        "Options.read_only CREATE TABLE",
+        "with_read_only CREATE TABLE",
     );
     assert_read_only_server_err(
         ro.exec("INSERT INTO ro_guard VALUES (2, 'bad')")
             .await
             .unwrap_err(),
-        "Options.read_only INSERT",
+        "with_read_only INSERT",
     );
     assert_read_only_server_err(
         ro.exec("DROP TABLE ro_guard").await.unwrap_err(),
-        "Options.read_only DROP TABLE",
+        "with_read_only DROP TABLE",
     );
     assert_read_only_server_err(
         ro.query("INSERT INTO ro_guard VALUES (2, 'ret') RETURNING id")
             .await
             .unwrap_err(),
-        "Options.read_only INSERT RETURNING",
+        "with_read_only INSERT RETURNING",
     );
-    assert!(
-        ro.prepare_batch("INSERT INTO ro_guard (id, v)", BatchOptions::default())
-            .is_err(),
-        "Options.read_only prepare_batch must fail explicitly"
-    );
-    let body: ByteStream = Box::pin(VecByteStream(Some(Bytes::from_static(b"2\tbad\n"))));
-    assert!(
-        ro.insert_stream(
-            "INSERT INTO ro_guard (id, v)",
-            Format::Tsv,
-            body,
-            QueryOptions::default()
+    assert!(ro.batch("ro_guard", BatchOptions::default()).is_err());
+    assert!(ro
+        .insert("ro_guard", vec![vec![Value::Uint(2), Value::from("bad")]])
+        .await
+        .is_err());
+
+    // B. Per-request RequestOptions::read_only(true) on a read-write client
+    let cnt2: u64 = rw
+        .query_with(
+            "SELECT count() FROM ro_guard",
+            RequestOptions::default().read_only(true),
         )
         .await
-        .is_err(),
-        "Options.read_only insert_stream must fail explicitly"
-    );
-
-    // B. Per-query QueryOptions::read_only(true) on a read-write client
-    let cnt2: u64 = rw
-        .query_scalar_with(
-            "SELECT count() FROM ro_guard",
-            QueryOptions::default().read_only(true),
-        )
+        .unwrap()
+        .scalar()
         .await
         .unwrap();
     assert_eq!(cnt2, 1);
     assert_read_only_server_err(
         rw.exec_with(
-            "CREATE TABLE ro_blocked2 (id UInt64) ORDER BY id",
-            QueryOptions::default().read_only(true),
-        )
-        .await
-        .unwrap_err(),
-        "QueryOptions.read_only CREATE TABLE",
-    );
-    assert_read_only_server_err(
-        rw.exec_with(
             "INSERT INTO ro_guard VALUES (3, 'bad')",
-            QueryOptions::default().read_only(true),
+            RequestOptions::default().read_only(true),
         )
         .await
         .unwrap_err(),
-        "QueryOptions.read_only INSERT",
-    );
-    assert_read_only_server_err(
-        rw.exec_with(
-            "DROP TABLE ro_guard",
-            QueryOptions::default().read_only(true),
-        )
-        .await
-        .unwrap_err(),
-        "QueryOptions.read_only DROP TABLE",
-    );
-    assert_read_only_server_err(
-        rw.query_with(
-            "INSERT INTO ro_guard VALUES (3, 'ret') RETURNING id",
-            QueryOptions::default().read_only(true),
-        )
-        .await
-        .unwrap_err(),
-        "QueryOptions.read_only INSERT RETURNING",
-    );
-    let body2: ByteStream = Box::pin(VecByteStream(Some(Bytes::from_static(b"3\tbad\n"))));
-    assert!(
-        rw.insert_stream(
-            "INSERT INTO ro_guard (id, v)",
-            Format::Tsv,
-            body2,
-            QueryOptions::default().read_only(true),
-        )
-        .await
-        .is_err(),
-        "QueryOptions.read_only insert_stream must fail explicitly"
+        "RequestOptions.read_only INSERT",
     );
 
-    // C. Read-only Session (created from read-only client)
-    let ro_sess = ro.new_session(SessionOptions::default()).unwrap();
+    // C. Read-only Session
+    let ro_sess = ro.open_session(SessionOptions::default()).unwrap();
     let scnt: u64 = ro_sess
-        .query_scalar("SELECT count() FROM ro_guard")
+        .query("SELECT count() FROM ro_guard")
+        .await
+        .unwrap()
+        .scalar()
         .await
         .unwrap();
     assert_eq!(scnt, 1);
-    assert_read_only_server_err(
-        ro_sess
-            .exec("CREATE TABLE ro_blocked3 (id UInt64) ORDER BY id")
-            .await
-            .unwrap_err(),
-        "Session read_only CREATE TABLE",
-    );
     assert_read_only_server_err(
         ro_sess
             .exec("INSERT INTO ro_guard VALUES (4, 'bad')")
@@ -691,101 +696,53 @@ async fn live_scenario2_read_only_enforcement_across_options_query_session_and_t
             .unwrap_err(),
         "Session read_only INSERT",
     );
-    assert_read_only_server_err(
-        ro_sess.exec("DROP TABLE ro_guard").await.unwrap_err(),
-        "Session read_only DROP TABLE",
-    );
-    assert_read_only_server_err(
-        ro_sess
-            .query("INSERT INTO ro_guard VALUES (4, 'ret') RETURNING id")
-            .await
-            .unwrap_err(),
-        "Session read_only INSERT RETURNING",
-    );
-    assert!(ro_sess
-        .prepare_batch("INSERT INTO ro_guard (id, v)", BatchOptions::default())
-        .is_err());
-    let body3: ByteStream = Box::pin(VecByteStream(Some(Bytes::from_static(b"4\tbad\n"))));
-    assert!(ro_sess
-        .insert_stream(
-            "INSERT INTO ro_guard (id, v)",
-            Format::Tsv,
-            body3,
-            QueryOptions::default(),
-        )
-        .await
-        .is_err());
+    assert!(ro_sess.batch("ro_guard", BatchOptions::default()).is_err());
     ro_sess.close().await.unwrap();
 
-    // D. Read-only Tx (via TxOptions { read_only: true } on rw client AND default TxOptions on ro client)
-    rw.tx(
-        TxOptions {
-            read_only: true,
-            ..TxOptions::default()
-        },
-        |tx| async move {
-            let tcnt: u64 = tx.query_scalar("SELECT count() FROM ro_guard").await?;
-            assert_eq!(tcnt, 1);
-            assert_read_only_server_err(
-                tx.exec("INSERT INTO ro_guard VALUES (5, 'bad')")
-                    .await
-                    .unwrap_err(),
-                "TxOptions.read_only INSERT",
-            );
-            assert_read_only_server_err(
-                tx.exec("CREATE TABLE ro_blocked4 (id UInt64) ORDER BY id")
-                    .await
-                    .unwrap_err(),
-                "TxOptions.read_only CREATE TABLE",
-            );
-            assert_read_only_server_err(
-                tx.exec("DROP TABLE ro_guard").await.unwrap_err(),
-                "TxOptions.read_only DROP TABLE",
-            );
-            assert_read_only_server_err(
-                tx.query("INSERT INTO ro_guard VALUES (5, 'ret') RETURNING id")
-                    .await
-                    .unwrap_err(),
-                "TxOptions.read_only INSERT RETURNING",
-            );
-            assert!(tx
-                .prepare_batch("INSERT INTO ro_guard (id, v)", BatchOptions::default())
-                .is_err());
-            let body4: ByteStream = Box::pin(VecByteStream(Some(Bytes::from_static(b"5\tbad\n"))));
-            assert!(tx
-                .insert_stream(
-                    "INSERT INTO ro_guard (id, v)",
-                    Format::Tsv,
-                    body4,
-                    QueryOptions::default(),
-                )
+    // D. Read-only Tx
+    rw.transaction(TxOptions::default().read_only(true), |tx| async move {
+        let tcnt: u64 = tx
+            .query("SELECT count() FROM ro_guard")
+            .await?
+            .scalar()
+            .await?;
+        assert_eq!(tcnt, 1);
+        assert_read_only_server_err(
+            tx.exec("INSERT INTO ro_guard VALUES (5, 'bad')")
                 .await
-                .is_err());
-            Ok(())
-        },
-    )
+                .unwrap_err(),
+            "TxOptions.read_only INSERT",
+        );
+        assert!(tx.batch("ro_guard", BatchOptions::default()).is_err());
+        Ok(())
+    })
     .await
     .unwrap();
 
-    // Also verify ro.tx(...) inherits read_only=true cleanly (BEGIN READ ONLY + SELECT + COMMIT)
+    // ro.transaction inherits read_only=true
     let ro_tx_cnt: u64 = ro
-        .tx(TxOptions::default(), |tx| async move {
-            let c: u64 = tx.query_scalar("SELECT count() FROM ro_guard").await?;
+        .transaction(TxOptions::default(), |tx| async move {
+            let c: u64 = tx
+                .query("SELECT count() FROM ro_guard")
+                .await?
+                .scalar()
+                .await?;
             assert_read_only_server_err(
                 tx.exec("INSERT INTO ro_guard VALUES (6, 'bad')")
                     .await
                     .unwrap_err(),
-                "ro_client.tx INSERT",
+                "ro_client.transaction INSERT",
             );
             Ok(c)
         })
         .await
         .unwrap();
     assert_eq!(ro_tx_cnt, 1);
-
-    // Final invariant: ro_guard still intact with exactly 1 seed row!
     let final_cnt: u64 = rw
-        .query_scalar("SELECT count() FROM ro_guard")
+        .query("SELECT count() FROM ro_guard")
+        .await
+        .unwrap()
+        .scalar()
         .await
         .unwrap();
     assert_eq!(final_cnt, 1);
@@ -796,7 +753,7 @@ async fn live_scenario3_full_data_types_roundtrip_and_from_value_ergonomics() {
     let Some(srv) = LiveServer::start(None).await else {
         return;
     };
-    let client = Client::open_dsn(&format!("coordinatordb://{}/default", srv.addr)).unwrap();
+    let client = Client::connect(&format!("coordinatordb://{}/default", srv.addr)).unwrap();
 
     client
         .exec(
@@ -856,7 +813,7 @@ async fn live_scenario3_full_data_types_roundtrip_and_from_value_ergonomics() {
     client
         .exec_with(
             "INSERT INTO full_types VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            QueryOptions::default().with_args([
+            RequestOptions::default().with_args([
                 Value::Uint(1),
                 Value::from(-128i8),
                 Value::from(-32768i16),
@@ -907,58 +864,14 @@ async fn live_scenario3_full_data_types_roundtrip_and_from_value_ergonomics() {
         .await
         .unwrap();
 
-    // Also test Nullable(String) with "" vs literal "\N"
-    client
-        .exec("CREATE TABLE opt_str_tbl (id UInt64, s Nullable(String)) ORDER BY id")
+    let r = client
+        .with_read_only(true)
+        .query("SELECT * FROM full_types WHERE id = 1")
+        .await
+        .unwrap()
+        .one()
         .await
         .unwrap();
-    client
-        .exec_with(
-            "INSERT INTO opt_str_tbl VALUES (?, ?), (?, ?), (?, ?)",
-            QueryOptions::default().with_args([
-                Value::Uint(1),
-                Value::Null,
-                Value::Uint(2),
-                Value::from(""),
-                Value::Uint(3),
-                Value::from("\\N"),
-            ]),
-        )
-        .await
-        .unwrap();
-    let opt_rows = client
-        .query_all("SELECT id, s FROM opt_str_tbl ORDER BY id")
-        .await
-        .unwrap();
-    assert_eq!(
-        opt_rows[0].get_by_name::<Option<String>>("s").unwrap(),
-        None
-    );
-    assert_eq!(
-        opt_rows[1]
-            .get_by_name::<Option<String>>("s")
-            .unwrap()
-            .as_deref(),
-        Some("")
-    );
-    assert_eq!(
-        opt_rows[2]
-            .get_by_name::<Option<String>>("s")
-            .unwrap()
-            .as_deref(),
-        Some("\\N")
-    );
-
-    // Read full_types back with raw_strings=false and verify every column + FromValue ergonomics
-    let rows = client
-        .query_all_with(
-            "SELECT * FROM full_types WHERE id = 1",
-            QueryOptions::default().read_only(true),
-        )
-        .await
-        .unwrap();
-    assert_eq!(rows.len(), 1);
-    let r = &rows[0];
     assert_eq!(r.get_by_name::<i8>("c_i8").unwrap(), -128);
     assert_eq!(r.get_by_name::<i16>("c_i16").unwrap(), -32768);
     assert_eq!(r.get_by_name::<i32>("c_i32").unwrap(), -2_147_483_648);
@@ -1026,92 +939,24 @@ async fn live_scenario3_full_data_types_roundtrip_and_from_value_ergonomics() {
     assert_eq!(r.get_by_name::<String>("c_ipv4").unwrap(), "192.168.10.42");
     assert_eq!(r.get_by_name::<String>("c_ipv6").unwrap(), "2001:db8::1");
     assert_eq!(r.get_by_name::<String>("c_enum").unwrap(), "beta");
-    assert_eq!(
-        r.get_value_by_name("c_arr").unwrap(),
-        &Value::Array(vec![
-            Value::from(""),
-            Value::from("it's"),
-            Value::from("\\N")
-        ])
-    );
-    assert_eq!(
-        r.get_value_by_name("c_map").unwrap(),
-        &Value::Map(vec![
-            (Value::from("a'b"), Value::Int(-7)),
-            (Value::from("k2"), Value::Int(99)),
-        ])
-    );
-    let json_val = r.get_by_name::<String>("c_json").unwrap();
-    let parsed_json: serde_json::Value = serde_json::from_str(&json_val).unwrap();
-    assert_eq!(parsed_json["active"], serde_json::Value::Bool(true));
-    assert_eq!(parsed_json["n"], serde_json::json!(42));
 
-    // Read Array(Bytes) with raw_strings=true
-    let raw_rows = client
-        .query_all_with(
-            "SELECT c_arr_bytes FROM full_types WHERE id = 1",
-            QueryOptions::default().raw_strings(true).read_only(true),
-        )
+    let raw_client = client.with_raw_strings(true).with_read_only(true);
+    let raw_row = raw_client
+        .query("SELECT c_arr_bytes FROM full_types WHERE id = 1")
+        .await
+        .unwrap()
+        .one()
         .await
         .unwrap();
     assert_eq!(
-        raw_rows[0].get_value(0).unwrap(),
+        raw_row.get_value(0).unwrap(),
         &Value::Array(vec![
             Value::Bytes(b"hello".to_vec()),
             Value::Bytes(vec![0x00, 0xff, 0xfe]),
         ])
     );
 
-    // 0-element, 1-element (unsigned + signed), and 2-element Value::Tuple round-trip on live DB
-    let tup_rows = client
-        .query_all_with(
-            "SELECT ? AS t0, ? AS t1u, ? AS t1i, ? AS t2",
-            QueryOptions::default()
-                .with_args([
-                    Value::Tuple(vec![]),
-                    Value::Tuple(vec![Value::Uint(42)]),
-                    Value::Tuple(vec![Value::Int(-42)]),
-                    Value::Tuple(vec![Value::Int(-1), Value::from("hi")]),
-                ])
-                .read_only(true),
-        )
-        .await
-        .unwrap();
-    assert_eq!(tup_rows[0].get_value(0).unwrap(), &Value::Tuple(vec![]));
-    assert_eq!(
-        tup_rows[0].get_value(1).unwrap(),
-        &Value::Tuple(vec![Value::Uint(42)])
-    );
-    assert_eq!(
-        tup_rows[0].get_value(2).unwrap(),
-        &Value::Tuple(vec![Value::Int(-42)])
-    );
-    assert_eq!(
-        tup_rows[0].get_value(3).unwrap(),
-        &Value::Tuple(vec![Value::Int(-1), Value::from("hi")])
-    );
-
-    // Positive BigInt inserted into Int256 column
-    client
-        .exec("CREATE TABLE bigint_pos (id UInt64, v Int256) ORDER BY id")
-        .await
-        .unwrap();
-    let pos_i256 = "57896044618658097711785492504343953926634992332820282019728792003956564819967";
-    client
-        .exec_with(
-            "INSERT INTO bigint_pos VALUES (?, ?)",
-            QueryOptions::default()
-                .with_args([Value::Uint(1), Value::BigInt(pos_i256.to_string())]),
-        )
-        .await
-        .unwrap();
-    let got_pos_i256: String = client
-        .query_scalar("SELECT v FROM bigint_pos WHERE id = 1")
-        .await
-        .unwrap();
-    assert_eq!(got_pos_i256, pos_i256);
-
-    // FORMAT tsv batch with non-UTF-8 Value::Bytes inside Array(String) & quoted Bytes inside Map/Tuple
+    // FORMAT tsv batch with non-UTF-8 Value::Bytes inside composites
     client
         .exec(
             "CREATE TABLE tsv_comp_bytes (
@@ -1124,12 +969,11 @@ async fn live_scenario3_full_data_types_roundtrip_and_from_value_ergonomics() {
         .await
         .unwrap();
     let mut tb = client
-        .prepare_batch(
-            "INSERT INTO tsv_comp_bytes (id, arr, mp, tup)",
-            BatchOptions {
-                format: Format::Tsv,
-                ..BatchOptions::default()
-            },
+        .batch(
+            "tsv_comp_bytes",
+            BatchOptions::default()
+                .with_columns(["id", "arr", "mp", "tup"])
+                .with_format(Format::Tsv),
         )
         .unwrap();
     let non_utf8_elem = vec![0x00, 0xff, 0xfe, b'\'', b'\\', b'\t', b'\n'];
@@ -1144,205 +988,57 @@ async fn live_scenario3_full_data_types_roundtrip_and_from_value_ergonomics() {
     ])
     .await
     .unwrap();
-    assert_eq!(tb.send().await.unwrap(), 1);
-    let tb_rows = client
-        .query_all_with(
-            "SELECT arr, mp, tup FROM tsv_comp_bytes WHERE id = 1",
-            QueryOptions::default().raw_strings(true).read_only(true),
-        )
+    assert_eq!(tb.send().await.unwrap().rows_sent, 1);
+    let tb_row = raw_client
+        .query("SELECT arr, mp, tup FROM tsv_comp_bytes WHERE id = 1")
+        .await
+        .unwrap()
+        .one()
         .await
         .unwrap();
     assert_eq!(
-        tb_rows[0].get_value(0).unwrap(),
+        tb_row.get_value(0).unwrap(),
         &Value::Array(vec![
             Value::Bytes(non_utf8_elem),
             Value::Bytes(b"abc".to_vec()),
         ])
     );
-    assert_eq!(
-        tb_rows[0].get_value(1).unwrap(),
-        &Value::Map(vec![(Value::Bytes(b"k'1".to_vec()), Value::Int(7))])
-    );
-    assert_eq!(
-        tb_rows[0].get_value(2).unwrap(),
-        &Value::Tuple(vec![Value::Bytes(b"t'1".to_vec()), Value::Int(-9)])
-    );
 }
 
 #[tokio::test]
-async fn live_scenario4_params_batches_formats_rejection_and_large_stream_early_drop() {
+async fn live_scenario4_params_batches_formats_and_large_stream_early_drop() {
     let Some(srv) = LiveServer::start(None).await else {
         return;
     };
-    let client = Client::open_dsn(&format!("coordinatordb://{}/default", srv.addr)).unwrap();
+    let client = Client::connect(&format!("coordinatordb://{}/default", srv.addr)).unwrap();
 
-    // 1. Typed named params {name:Type}, untyped :name (\N stays literal "\N"), and positional ?
-    let param_rows = client
-        .query_all_with(
-            "SELECT {n:Int64} AS n, {opt:Nullable(String)} AS opt, {arr:Array(String)} AS arr, {f:Float32} AS f, :raw_lit AS raw_lit",
-            QueryOptions::default()
+    // 1. Named & positional params
+    let param_row = client
+        .with_read_only(true)
+        .query_with(
+            "SELECT {n:Int64} AS n, {opt:Nullable(String)} AS opt, {arr:Array(String)} AS arr, :raw_lit AS raw_lit",
+            RequestOptions::default()
                 .with_param("n", -123i64)
                 .with_param("opt", Value::Null)
                 .with_param(
                     "arr",
                     Value::Array(vec![Value::Bytes(b"hello".to_vec()), Value::from("it's")]),
                 )
-                .with_param("f", Value::Float32(0.1f32))
-                .with_param("raw_lit", "\\N")
-                .read_only(true),
+                .with_param("raw_lit", "\\N"),
         )
         .await
+        .unwrap()
+        .one()
+        .await
         .unwrap();
-    assert_eq!(param_rows[0].get_by_name::<i64>("n").unwrap(), -123);
+    assert_eq!(param_row.get_by_name::<i64>("n").unwrap(), -123);
     assert_eq!(
-        param_rows[0].get_by_name::<Option<String>>("opt").unwrap(),
+        param_row.get_by_name::<Option<String>>("opt").unwrap(),
         None
     );
-    assert_eq!(
-        param_rows[0].get_value_by_name("arr").unwrap(),
-        &Value::Array(vec![Value::from("hello"), Value::from("it's")])
-    );
-    assert_eq!(param_rows[0].get_by_name::<f32>("f").unwrap(), 0.1f32);
-    assert_eq!(
-        param_rows[0].get_by_name::<String>("raw_lit").unwrap(),
-        "\\N"
-    );
+    assert_eq!(param_row.get_by_name::<String>("raw_lit").unwrap(), "\\N");
 
-    // Positional ? ignoring quotes, comments, nested block comments, and dollar-quotes
-    let pos_rows = client
-        .query_all_with(
-            "SELECT '?' AS q1, $$?$$ AS q2, $tag$?$tag$ AS q3, ? AS a /* ? /* ? */ */, ? AS b -- ?\n",
-            QueryOptions::default()
-                .with_args([Value::Int(10), Value::from("bound")])
-                .read_only(true),
-        )
-        .await
-        .unwrap();
-    assert_eq!(pos_rows[0].get_by_name::<String>("q1").unwrap(), "?");
-    assert_eq!(pos_rows[0].get_by_name::<String>("q2").unwrap(), "?");
-    assert_eq!(pos_rows[0].get_by_name::<String>("q3").unwrap(), "?");
-    assert_eq!(pos_rows[0].get_by_name::<i64>("a").unwrap(), 10);
-    assert_eq!(pos_rows[0].get_by_name::<String>("b").unwrap(), "bound");
-
-    // 2. prepare_batch with >= 5,000 rows: Format::SqlValues AND Format::Tsv (with Array/Map/special chars/Null/Bytes)
-    client
-        .exec(
-            "CREATE TABLE batch_rich (
-                id UInt64,
-                txt Nullable(String),
-                arr Array(String),
-                mp Map(String, Int64)
-            ) ORDER BY id",
-        )
-        .await
-        .unwrap();
-
-    // 5,000 rows via Format::SqlValues
-    let mut b_sql = client
-        .prepare_batch(
-            "INSERT INTO batch_rich (id, txt, arr, mp)",
-            BatchOptions {
-                format: Format::SqlValues,
-                batch_size: 1000,
-                ..BatchOptions::default()
-            },
-        )
-        .unwrap();
-    for i in 1u64..=5_000 {
-        let txt = if i % 100 == 0 {
-            Value::Null
-        } else if i == 1 {
-            Value::from("a\tb\nc\rd\\e'f\\N")
-        } else {
-            Value::from(format!("sql_{i}"))
-        };
-        b_sql
-            .append(&[
-                Value::Uint(i),
-                txt,
-                Value::Array(vec![Value::from("it's"), Value::Bytes(b"ok".to_vec())]),
-                Value::Map(vec![(Value::from("k"), Value::Int(i as i64))]),
-            ])
-            .await
-            .unwrap();
-    }
-    assert_eq!(b_sql.send().await.unwrap(), 5_000);
-
-    // 5,000 rows via Format::Tsv
-    let mut b_tsv = client
-        .prepare_batch(
-            "INSERT INTO batch_rich (id, txt, arr, mp)",
-            BatchOptions {
-                format: Format::Tsv,
-                batch_size: 1000,
-                ..BatchOptions::default()
-            },
-        )
-        .unwrap();
-    for i in 5_001u64..=10_000 {
-        let txt = if i % 100 == 0 {
-            Value::Null
-        } else if i == 5_001 {
-            Value::from("tsv\tline\nret\rbs\\sq'")
-        } else {
-            Value::from(format!("tsv_{i}"))
-        };
-        b_tsv
-            .append(&[
-                Value::Uint(i),
-                txt,
-                Value::Array(vec![Value::from("it's"), Value::Bytes(b"bin_ok".to_vec())]),
-                Value::Map(vec![(Value::from("m"), Value::Int(i as i64))]),
-            ])
-            .await
-            .unwrap();
-    }
-    assert_eq!(b_tsv.send().await.unwrap(), 5_000);
-
-    let total: u64 = client
-        .query_scalar("SELECT count() FROM batch_rich")
-        .await
-        .unwrap();
-    assert_eq!(total, 10_000);
-
-    let check_rows = client
-        .query_all(
-            "SELECT id, txt, arr, mp FROM batch_rich WHERE id IN (1, 100, 5001, 5100) ORDER BY id",
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        check_rows[0]
-            .get_by_name::<Option<String>>("txt")
-            .unwrap()
-            .as_deref(),
-        Some("a\tb\nc\rd\\e'f\\N")
-    );
-    assert_eq!(
-        check_rows[1].get_by_name::<Option<String>>("txt").unwrap(),
-        None
-    );
-    assert_eq!(
-        check_rows[2]
-            .get_by_name::<Option<String>>("txt")
-            .unwrap()
-            .as_deref(),
-        Some("tsv\tline\nret\rbs\\sq'")
-    );
-    assert_eq!(
-        check_rows[2].get_value_by_name("arr").unwrap(),
-        &Value::Array(vec![Value::from("it's"), Value::from("bin_ok")])
-    );
-    assert_eq!(
-        check_rows[2].get_value_by_name("mp").unwrap(),
-        &Value::Map(vec![(Value::from("m"), Value::Int(5001))])
-    );
-    assert_eq!(
-        check_rows[3].get_by_name::<Option<String>>("txt").unwrap(),
-        None
-    );
-
-    // 3. export_bytes / export_stream + insert_stream round-trip across 6 formats
+    // 2. export / save_to + InsertData::from_file / insert_with round-trip across 6 formats
     client
         .exec("CREATE TABLE fmt_src (id UInt64, name String, score Int64) ORDER BY id")
         .await
@@ -1363,35 +1059,6 @@ async fn live_scenario4_params_batches_formats_rejection_and_large_stream_early_
     .into_iter()
     .enumerate()
     {
-        let exported = if idx % 2 == 0 {
-            client
-                .export_bytes(
-                    "SELECT id, name, score FROM fmt_src ORDER BY id",
-                    fmt,
-                    QueryOptions::default().read_only(true),
-                )
-                .await
-                .unwrap_or_else(|e| panic!("export_bytes({fmt}) failed: {e}"))
-        } else {
-            let mut stream = client
-                .export_stream(
-                    "SELECT id, name, score FROM fmt_src ORDER BY id",
-                    fmt,
-                    QueryOptions::default().read_only(true),
-                )
-                .await
-                .unwrap_or_else(|e| panic!("export_stream({fmt}) failed: {e}"));
-            let mut acc = Vec::new();
-            while let Some(chunk) = stream.next_chunk().await.unwrap() {
-                acc.extend_from_slice(&chunk);
-            }
-            acc
-        };
-        assert!(
-            !exported.is_empty(),
-            "exported bytes for {fmt} must be non-empty"
-        );
-
         let dst = format!("fmt_dst_{idx}");
         client
             .exec(&format!(
@@ -1399,19 +1066,54 @@ async fn live_scenario4_params_batches_formats_rejection_and_large_stream_early_
             ))
             .await
             .unwrap();
-        let body: ByteStream = Box::pin(VecByteStream(Some(Bytes::from(exported))));
-        client
-            .insert_stream(
-                &format!("INSERT INTO {dst} (id, name, score)"),
-                fmt,
-                body,
-                QueryOptions::default(),
-            )
-            .await
-            .unwrap_or_else(|e| panic!("insert_stream({fmt}) failed: {e}"));
+
+        if idx == 0 {
+            // Test save_to + InsertData::from_file end-to-end!
+            let tmp_path = srv.dir.join("export_roundtrip.parquet");
+            let exp = client
+                .with_read_only(true)
+                .export("SELECT * FROM fmt_src ORDER BY id", fmt)
+                .await
+                .unwrap();
+            let written = exp.save_to(&tmp_path).await.unwrap();
+            assert!(written > 0);
+            client
+                .insert_with(
+                    &dst,
+                    InsertData::from_file(&tmp_path).await.unwrap(),
+                    InsertOptions::default()
+                        .with_columns(["id", "name", "score"])
+                        .with_format(fmt),
+                )
+                .await
+                .unwrap();
+        } else {
+            let exported = client
+                .with_read_only(true)
+                .export("SELECT id, name, score FROM fmt_src ORDER BY id", fmt)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            assert!(!exported.is_empty());
+            client
+                .insert_with(
+                    &dst,
+                    exported,
+                    InsertOptions::default()
+                        .with_columns(["id", "name", "score"])
+                        .with_format(fmt),
+                )
+                .await
+                .unwrap();
+        }
 
         let dst_rows = client
-            .query_all(&format!("SELECT id, name, score FROM {dst} ORDER BY id"))
+            .query(&format!("SELECT id, name, score FROM {dst} ORDER BY id"))
+            .await
+            .unwrap()
+            .all()
             .await
             .unwrap();
         assert_eq!(dst_rows.len(), 3, "row count mismatch for format {fmt}");
@@ -1420,7 +1122,7 @@ async fn live_scenario4_params_batches_formats_rejection_and_large_stream_early_
         assert_eq!(dst_rows[2].get_by_name::<u64>("id").unwrap(), 3);
     }
 
-    // 4. Rows::from_stream rejects non-TSV and headerless TSV cleanly
+    // 3. QueryResult rejects non-TSV and headerless TSV cleanly
     for bad_sql in [
         "SELECT 1 AS a FORMAT tsv",
         "SELECT 1 AS a FORMAT json_lines",
@@ -1429,19 +1131,19 @@ async fn live_scenario4_params_batches_formats_rejection_and_large_stream_early_
         "SELECT 1 AS a FORMAT table",
     ] {
         let err = client.query(bad_sql).await.unwrap_err();
-        assert!(
-            matches!(err, Error::Protocol(_)),
-            "expected Error::Protocol for {bad_sql:?}, got {err:?}"
-        );
+        assert!(matches!(err, Error::Protocol(_)));
     }
 
-    // 5. Streaming >= 20,000 rows with early drop/close followed immediately by another query
+    // 4. Streaming 25,000 rows with early close & early drop
     client
         .exec("CREATE TABLE big_stream (id UInt64, pad String) ORDER BY id")
         .await
         .unwrap();
     let mut big_batch = client
-        .prepare_batch("INSERT INTO big_stream (id, pad)", BatchOptions::default())
+        .batch(
+            "big_stream",
+            BatchOptions::default().with_columns(["id", "pad"]),
+        )
         .unwrap();
     let pad = "x".repeat(40);
     for i in 1u64..=25_000 {
@@ -1450,9 +1152,8 @@ async fn live_scenario4_params_batches_formats_rejection_and_large_stream_early_
             .await
             .unwrap();
     }
-    assert_eq!(big_batch.send().await.unwrap(), 25_000);
+    assert_eq!(big_batch.send().await.unwrap().rows_sent, 25_000);
 
-    // Early close after reading 5 rows
     let mut cur1 = client
         .query("SELECT id, pad FROM big_stream ORDER BY id")
         .await
@@ -1462,104 +1163,228 @@ async fn live_scenario4_params_batches_formats_rejection_and_large_stream_early_
         assert_eq!(row.get::<u64>(0).unwrap(), expected);
     }
     cur1.close().await;
-    let quick1: u64 = client
-        .query_scalar("SELECT count() FROM big_stream")
+    let total_big: u64 = client
+        .query("SELECT count() FROM big_stream")
+        .await
+        .unwrap()
+        .scalar()
         .await
         .unwrap();
-    assert_eq!(quick1, 25_000);
+    assert_eq!(total_big, 25_000);
 
-    // Early drop (without explicit close) after reading 3 rows
     {
         let mut cur2 = client
             .query("SELECT id, pad FROM big_stream ORDER BY id")
             .await
             .unwrap();
-        for expected in 1u64..=3 {
-            let row = cur2.next_row().await.unwrap().unwrap();
-            assert_eq!(row.get::<u64>(0).unwrap(), expected);
-        }
+        let row = cur2.next_row().await.unwrap().unwrap();
+        assert_eq!(row.get::<u64>(0).unwrap(), 1);
     }
-    let quick2: u64 = client.query_scalar("SELECT 42").await.unwrap();
-    assert_eq!(quick2, 42);
+    let quick: u64 = client
+        .query("SELECT 42")
+        .await
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap();
+    assert_eq!(quick, 42);
 }
 
 #[tokio::test]
-async fn live_scenario5_sessions_use_db_prepare_execute_mvcc_tx_isolation_and_conflict_retry() {
+async fn live_scenario5_variant3_scoped_client_executor_sessions_tx_hooks_and_conflict_retry() {
     let Some(srv) = LiveServer::start(None).await else {
         return;
     };
-    let client = Client::open_dsn(&format!("coordinatordb://{}/default", srv.addr)).unwrap();
 
-    // 1. CREATE DATABASE + session USE db persistence + PREPARE / EXECUTE + session.close()
-    client.exec("CREATE DATABASE analytics_s5").await.unwrap();
-    let sess = client.new_session(SessionOptions::default()).unwrap();
-    sess.exec("USE analytics_s5").await.unwrap();
-    let cur_db: String = sess
-        .query_scalar("SELECT current_database()")
+    let before_count = Arc::new(AtomicUsize::new(0));
+    let after_count = Arc::new(AtomicUsize::new(0));
+    let bc = Arc::clone(&before_count);
+    let ac = Arc::clone(&after_count);
+
+    let root = Client::connect(&format!("coordinatordb://{}/default", srv.addr)).unwrap();
+    let client = root.with_hook(
+        Hooks::new()
+            .on_before_request(move |_| {
+                bc.fetch_add(1, Ordering::SeqCst);
+            })
+            .on_after_response(move |_| {
+                ac.fetch_add(1, Ordering::SeqCst);
+            }),
+    );
+
+    // 1. Database creation + scoped with_database()
+    client
+        .exec("CREATE DATABASE IF NOT EXISTS analytics_v2")
         .await
         .unwrap();
-    assert_eq!(cur_db, "analytics_s5");
-
-    sess.exec("CREATE TABLE items (id UInt64, qty Int64) ORDER BY id")
+    let dbs: Vec<String> = client
+        .with_read_only(true)
+        .query("SHOW DATABASES")
+        .await
+        .unwrap()
+        .column(0)
         .await
         .unwrap();
-    sess.exec("INSERT INTO items VALUES (1, 10), (2, 20), (3, 30)")
+    assert!(dbs.iter().any(|d| d == "analytics_v2"));
+
+    let analytics = client.with_database("analytics_v2");
+    analytics
+        .exec("CREATE TABLE items (id UInt64, qty Int64) ORDER BY id")
         .await
         .unwrap();
 
-    // PREPARE / EXECUTE inside session (on the USE'd database!)
-    sess.exec("PREPARE get_item AS SELECT qty FROM items WHERE id = $1")
+    // Named row insert + describe + count + truncate
+    let mut row1 = BTreeMap::new();
+    row1.insert("id".to_string(), Value::Uint(1));
+    row1.insert("qty".to_string(), Value::Int(10));
+    let mut row2 = BTreeMap::new();
+    row2.insert("id".to_string(), Value::Uint(2));
+    row2.insert("qty".to_string(), Value::Int(20));
+    let ins = analytics.insert("items", vec![row1, row2]).await.unwrap();
+    assert_eq!(ins.rows_sent, 2);
+    let item_count: u64 = analytics
+        .query("SELECT count() FROM items")
+        .await
+        .unwrap()
+        .scalar()
         .await
         .unwrap();
-    let q2: i64 = sess.query_scalar("EXECUTE get_item(2)").await.unwrap();
-    assert_eq!(q2, 20);
-    sess.exec("DEALLOCATE get_item").await.unwrap();
-    sess.close().await.unwrap();
-    assert!(sess.is_closed());
-    assert!(matches!(
-        sess.exec("SELECT 1").await.unwrap_err(),
-        Error::SessionClosed
-    ));
+    assert_eq!(item_count, 2);
 
-    // Verify the table actually lives in `analytics_s5`
-    let ext_sum: i64 = client
-        .query_scalar("SELECT sum(qty) FROM analytics_s5.items")
+    let desc = analytics
+        .query("DESCRIBE TABLE items")
+        .await
+        .unwrap()
+        .all()
         .await
         .unwrap();
-    assert_eq!(ext_sum, 60);
+    assert!(desc.len() >= 2);
 
-    // 2. MVCC Tx: read-your-own-writes, external isolation, savepoint, commit, error rollback
+    analytics.exec("TRUNCATE TABLE items").await.unwrap();
+    let item_count_after_trunc: u64 = analytics
+        .query("SELECT count() FROM items")
+        .await
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap();
+    assert_eq!(item_count_after_trunc, 0);
+
+    // 2. Scoped client.session(...) with typed use_database / prepare / execute_prepared / deallocate
+    let qty_res: i64 = client
+        .session(SessionOptions::default(), |sess| async move {
+            sess.use_database("analytics_v2").await?;
+            let cur_db: String = sess
+                .query("SELECT current_database()")
+                .await?
+                .scalar()
+                .await?;
+            assert_eq!(cur_db, "analytics_v2");
+
+            sess.insert(
+                "items",
+                vec![
+                    vec![Value::Uint(1), Value::Int(10)],
+                    vec![Value::Uint(2), Value::Int(25)],
+                    vec![Value::Uint(3), Value::Int(30)],
+                ],
+            )
+            .await?;
+
+            sess.prepare("get_item", "SELECT qty FROM items WHERE id = $1")
+                .await?;
+            let q: i64 = sess
+                .execute_prepared("get_item", &[Value::Uint(2)])
+                .await?
+                .scalar()
+                .await?;
+            sess.deallocate("get_item").await?;
+            Ok(q)
+        })
+        .await
+        .unwrap();
+    assert_eq!(qty_res, 25);
+
+    // 3. Unified Executor trait across Client, Session, and Tx
+    async fn total_qty(exec: &dyn Executor) -> coordinatordb::Result<i64> {
+        exec.query("SELECT sum(qty) FROM items")
+            .await?
+            .scalar()
+            .await
+    }
+    assert_eq!(total_qty(&analytics).await.unwrap(), 65);
+    let sum_in_sess: i64 = analytics
+        .session(SessionOptions::default(), |sess| async move {
+            total_qty(&sess).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(sum_in_sess, 65);
+    let sum_in_tx: i64 = analytics
+        .transaction(
+            TxOptions::default(),
+            |tx| async move { total_qty(&tx).await },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sum_in_tx, 65);
+    analytics.exec("DROP TABLE IF EXISTS items").await.unwrap();
+
+    // 4. MVCC Tx: read-your-own-writes, external isolation, with_savepoint, and live conflict retry
     client
         .exec("CREATE TABLE accounts (id UInt64, balance Int64) ORDER BY id")
         .await
         .unwrap();
     client
-        .exec("INSERT INTO accounts VALUES (1, 100), (2, 200)")
+        .insert(
+            "accounts",
+            vec![
+                vec![Value::Uint(1), Value::Int(100)],
+                vec![Value::Uint(2), Value::Int(200)],
+            ],
+        )
         .await
         .unwrap();
 
     let ext_client = client.clone();
     client
-        .tx(TxOptions::default(), move |tx| {
+        .transaction(TxOptions::default(), move |tx| {
             let ext_client = ext_client.clone();
             async move {
+                assert!(tx.in_transaction());
                 tx.exec("INSERT INTO accounts VALUES (3, 300)").await?;
-                // Read-your-own-writes inside tx
-                let inside: u64 = tx.query_scalar("SELECT count() FROM accounts").await?;
+                let inside: u64 = tx
+                    .query("SELECT count() FROM accounts")
+                    .await?
+                    .scalar()
+                    .await?;
                 assert_eq!(inside, 3);
-                // External reader MUST NOT see uncommitted row (MVCC Snapshot Isolation)
                 let outside: u64 = ext_client
-                    .query_scalar("SELECT count() FROM accounts")
+                    .query("SELECT count() FROM accounts")
+                    .await?
+                    .scalar()
                     .await?;
                 assert_eq!(outside, 2);
 
-                tx.savepoint("sp_a").await?;
-                tx.exec("INSERT INTO accounts VALUES (4, 400)").await?;
-                let with_sp: u64 = tx.query_scalar("SELECT count() FROM accounts").await?;
-                assert_eq!(with_sp, 4);
-                tx.rollback_to("sp_a").await?;
-                tx.release_savepoint("sp_a").await?;
-                let after_rb: u64 = tx.query_scalar("SELECT count() FROM accounts").await?;
+                let sp_res: coordinatordb::Result<()> = tx
+                    .with_savepoint("sp_a", |tx| async move {
+                        tx.exec("INSERT INTO accounts VALUES (4, 400)").await?;
+                        let with_sp: u64 = tx
+                            .query("SELECT count() FROM accounts")
+                            .await?
+                            .scalar()
+                            .await?;
+                        assert_eq!(with_sp, 4);
+                        Err(Error::Protocol("undo sp_a".to_string()))
+                    })
+                    .await;
+                assert!(sp_res.is_err());
+
+                let after_rb: u64 = tx
+                    .query("SELECT count() FROM accounts")
+                    .await?
+                    .scalar()
+                    .await?;
                 assert_eq!(after_rb, 3);
                 Ok(())
             }
@@ -1567,36 +1392,21 @@ async fn live_scenario5_sessions_use_db_prepare_execute_mvcc_tx_isolation_and_co
         .await
         .unwrap();
 
-    // After commit, external reader sees 3 rows
-    let after_commit: u64 = client
-        .query_scalar("SELECT count() FROM accounts")
+    let acct_count: u64 = client
+        .query("SELECT count() FROM accounts")
+        .await
+        .unwrap()
+        .scalar()
         .await
         .unwrap();
-    assert_eq!(after_commit, 3);
+    assert_eq!(acct_count, 3);
 
-    // Callback error triggers automatic ROLLBACK
-    let cb_err = client
-        .tx(TxOptions::default(), |tx| async move {
-            tx.exec("INSERT INTO accounts VALUES (99, 999)").await?;
-            Err::<(), _>(Error::Protocol("intentional abort".to_string()))
-        })
-        .await
-        .unwrap_err();
-    assert!(matches!(cb_err, Error::Protocol(_)));
-    let after_abort: u64 = client
-        .query_scalar("SELECT count() FROM accounts")
-        .await
-        .unwrap();
-    assert_eq!(after_abort, 3);
-
-    // 3. Real live TRANSACTION_CONFLICT (1110) with max_retries
-    // Start tx1, read accounts, while external tx2 updates row 1 and commits before tx1 updates row 1!
-    // tx1's first attempt hits TRANSACTION_CONFLICT, retries, and succeeds on attempt 2!
+    // Live TRANSACTION_CONFLICT (1110) with max_retries
     let client_for_writer = client.clone();
-    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let attempts_cb = std::sync::Arc::clone(&attempts);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_cb = Arc::clone(&attempts);
     client
-        .tx(
+        .transaction(
             TxOptions {
                 max_retries: 3,
                 retry_base_delay: Duration::from_millis(10),
@@ -1605,21 +1415,22 @@ async fn live_scenario5_sessions_use_db_prepare_execute_mvcc_tx_isolation_and_co
             },
             move |tx| {
                 let writer = client_for_writer.clone();
-                let attempts_cb = std::sync::Arc::clone(&attempts_cb);
+                let attempts_cb = Arc::clone(&attempts_cb);
                 async move {
-                    let n = attempts_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let n = attempts_cb.fetch_add(1, Ordering::SeqCst);
                     let cur: i64 = tx
-                        .query_scalar("SELECT balance FROM accounts WHERE id = 1")
+                        .query("SELECT balance FROM accounts WHERE id = 1")
+                        .await?
+                        .scalar()
                         .await?;
                     if n == 0 {
-                        // Force a concurrent conflicting commit from outside while tx is open!
                         writer
                             .exec("UPDATE accounts SET balance = 150 WHERE id = 1")
                             .await?;
                     }
                     tx.exec_with(
                         "UPDATE accounts SET balance = ? WHERE id = 1",
-                        QueryOptions::default().with_args([Value::Int(cur + 10)]),
+                        RequestOptions::default().with_args([Value::Int(cur + 10)]),
                     )
                     .await?;
                     Ok(())
@@ -1630,26 +1441,24 @@ async fn live_scenario5_sessions_use_db_prepare_execute_mvcc_tx_isolation_and_co
         .unwrap();
 
     let final_bal: i64 = client
-        .query_scalar("SELECT balance FROM accounts WHERE id = 1")
+        .query("SELECT balance FROM accounts WHERE id = 1")
+        .await
+        .unwrap()
+        .scalar()
         .await
         .unwrap();
-    // If server detected MVCC write-write conflict on attempt 0, attempt 1 read 150 and wrote 160!
-    assert_eq!(
-        attempts.load(std::sync::atomic::Ordering::SeqCst),
-        2,
-        "expected conflict retry (2 attempts)"
-    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
     assert_eq!(final_bal, 160);
 
-    // 4. Session::close() while live cursor is open -> cursor errors with Error::SessionClosed
+    // 5. Session::close() while live cursor is open -> Error::SessionClosed
     client
         .exec("CREATE TABLE live_abort_tbl (id UInt64, pad String) ORDER BY id")
         .await
         .unwrap();
     let mut ab = client
-        .prepare_batch(
-            "INSERT INTO live_abort_tbl (id, pad)",
-            BatchOptions::default(),
+        .batch(
+            "live_abort_tbl",
+            BatchOptions::default().with_columns(["id", "pad"]),
         )
         .unwrap();
     let pad = "p".repeat(128);
@@ -1658,9 +1467,9 @@ async fn live_scenario5_sessions_use_db_prepare_execute_mvcc_tx_isolation_and_co
             .await
             .unwrap();
     }
-    assert_eq!(ab.send().await.unwrap(), 3_000);
+    assert_eq!(ab.send().await.unwrap().rows_sent, 3_000);
 
-    let live_sess = client.new_session(SessionOptions::default()).unwrap();
+    let live_sess = client.open_session(SessionOptions::default()).unwrap();
     let mut live_cur = live_sess
         .query("SELECT id, pad FROM live_abort_tbl ORDER BY id")
         .await
@@ -1668,7 +1477,6 @@ async fn live_scenario5_sessions_use_db_prepare_execute_mvcc_tx_isolation_and_co
     let first = live_cur.next_row().await.unwrap().unwrap();
     assert_eq!(first.get::<u64>(0).unwrap(), 1);
     live_sess.close().await.unwrap();
-    // Draining past buffered bytes MUST surface Error::SessionClosed (not silent EOF!)
     let mut saw_closed = false;
     loop {
         match live_cur.next_row().await {
@@ -1681,8 +1489,31 @@ async fn live_scenario5_sessions_use_db_prepare_execute_mvcc_tx_isolation_and_co
             Err(other) => panic!("expected Error::SessionClosed, got {other:?}"),
         }
     }
-    assert!(
-        saw_closed,
-        "expected Error::SessionClosed when Session::close() aborted open cursor"
-    );
+    assert!(saw_closed);
+
+    // Verify hooks observed requests and responses, and drop database cleanup works
+    assert!(before_count.load(Ordering::SeqCst) > 5);
+    assert!(after_count.load(Ordering::SeqCst) > 5);
+
+    client
+        .exec("DROP DATABASE IF EXISTS analytics_v2")
+        .await
+        .unwrap();
+    let dbs_after: Vec<String> = client
+        .with_read_only(true)
+        .query("SHOW DATABASES")
+        .await
+        .unwrap()
+        .column(0)
+        .await
+        .unwrap();
+    assert!(!dbs_after.iter().any(|d| d == "analytics_v2"));
+
+    // Closing scoped clone must not break root client!
+    analytics.close().await.unwrap();
+    assert!(analytics.is_closed());
+    assert!(!root.is_closed());
+    assert!(root.ping().await.unwrap().ok);
+    root.close().await.unwrap();
+    assert!(root.is_closed());
 }

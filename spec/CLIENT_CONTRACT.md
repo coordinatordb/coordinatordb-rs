@@ -1,11 +1,11 @@
-# CoordinatorDB Client Contract (v1.0)
+# CoordinatorDB Client Contract (v2.0)
 
 Language-neutral specification for official and third-party **CoordinatorDB HTTP clients** (Go, Java/JDBC, TypeScript/JS, Python, Rust, PHP, C#, etc.), verified directly against the CoordinatorDB Rust engine (`database/`).
 
 Machine-readable registries & conformance test vectors live alongside this document:
-- [`error_codes.json`](error_codes.json) — all 145 stable engine error codes, categories, HTTP status codes, and retryability flags.
-- [`formats.json`](formats.json) — all 22 built-in data formats with input/output capabilities, header modes, random-access/external-schema flags, and MIME `Content-Type`s.
-- [`conformance.json`](conformance.json) — golden test vectors for DSN parsing, error parsing, `ColumnType` parsing, TSV escaping, SQL lexing, `quoteIdentifier`, `prepareForFormat`, SQL literal encoding, and HTTP `param_*` encoding.
+- [`error_codes.json`](error_codes.json) — all 147 stable engine error codes, categories, HTTP status codes, and retryability flags.
+- [`formats.json`](formats.json) — all 23 built-in data formats with input/output capabilities, header modes, random-access/external-schema flags, and MIME `Content-Type`s.
+- [`conformance.json`](conformance.json) — golden test vectors for DSN parsing, error parsing, typed error subtype classification, `ColumnType` parsing, TSV escaping, SQL lexing, `quoteIdentifier`, `prepareForFormat`, SQL literal encoding, and HTTP `param_*` encoding.
 - [`generate.py`](generate.py) — zero-dependency script to regenerate, verify (`--check`) against `database/`, and sync/verify (`--sync-sdks` / `--check-sync`) across sibling SDK repositories.
 
 ---
@@ -252,7 +252,7 @@ CoordinatorDB::Exception [code=<int> name=<UPPER_SNAKE>]: <message>
 
 - Streaming row-by-row batch builders SHOULD default to `FORMAT sql_values` (`FormatSQLValues`) to preserve exact distinction between `""` / `"NULL"` vs SQL `NULL` (CoordinatorDB's `FORMAT tsv` input checks `""`, `NULL`, and `\N` **before** unescaping and treats all three as SQL `NULL`), high-precision `Decimal(38, 10)`, and 128/256-bit integers, streaming over a chunked HTTP request body in O(1) memory to avoid `TOO_MANY_PARTS`.
 - `INSERT ... FORMAT <fmt>` MUST NOT have a trailing `;` before the data stream (rejected with `SYNTAX_ERROR`). Inline data (if present in `query`) precedes streamed body bytes up to the first blank line; successful inserts return `200 OK` with `Content-Length: 0`.
-- Raw `Export(query, format, writer)` and `InsertReader(insertSQL, format, reader)` MUST stream bytes directly without buffering entire payloads in memory, supporting all 22 formats in [`formats.json`](formats.json).
+- Raw `Export(query, format, writer)` and `InsertReader(insertSQL, format, reader)` MUST stream bytes directly without buffering entire payloads in memory, supporting all 23 formats in [`formats.json`](formats.json).
 
 ---
 
@@ -269,3 +269,207 @@ CoordinatorDB::Exception [code=<int> name=<UPPER_SNAKE>]: <message>
   - `DateTime`/`DateTime64` text output omits the timezone suffix (clients use `ColumnType.timezone`, defaulting to UTC).
   - `Time`/`Time64` span `-999:59:59` to `+999:59:59` (not just `00:00:00..23:59:59`).
   - `Tuple`/`Nested` non-plain field names are emitted in backticks with backslash escapes (`` Tuple(`a b` Int8, `x,y` String) ``); `QBit(E, D)` serializes as an array of `E`; `Bitmap` serializes as Base64; `JSON` omits dynamic `null` paths while preserving declared typed `null` paths.
+
+---
+
+## 9. Public Client API Contract (v2.0 — Immutable Scoped Client & Short Methods)
+
+Sections 1–8 define the wire protocol, DSN rules, streaming formats, lexing, error codes, and type semantics. Section 9 defines the canonical **v2.0 Variant 3 API ("Immutable Scoped Client (`with*`) + Short Methods")** — inspired by Go `pgx` and modern HTTP SDKs — for native SDKs (**PHP, JS/TS, Go, Rust**). Standard language driver interfaces — Go's `database/sql/driver` (`driver_sql.go` / `stdlib/`) and Java's `java.sql.*` (JDBC 4.2) — keep their fixed standard-library signatures.
+
+> **Clean-Slate Direct API Policy (Variant 3)**: Every execution, session, and transaction operation lives directly on `Client`, `Session`, and `Tx` as short, composable methods — with **zero** intermediate domain service wrapper classes or legacy v1 aliases (`Open`, `fromDsn`, `queryAll`, `queryOne`, `queryMaybeOne`, `queryScalar`, `exportStream`, `exportBytes`, `exportToResource`, `insertStream`, `prepareBatch`, `newSession`, `beginTx`, `serverVersion`). Request modifiers (`database`, `readOnly`, `timeout`, `headers`, `hook`, `rawStrings`) are attached via immutable `with*` clones so 95% of calls require no `RequestOptions` object at all.
+
+### 9.1 Entrypoint, Lifecycle & Immutable Scoped Clones (`with*`)
+
+#### Root `Client` Entrypoint
+Clients expose a single canonical connection entrypoint accepting a DSN string (Section 2), structured options, and (in PHP) a plain config array:
+- **PHP**: `Client::connect(string|ClientOptions|array $config = []): self` — accepts a DSN string, a plain associative config array (e.g. `['addr' => '127.0.0.1:24702', 'database' => 'analytics', 'user' => 'app', 'password' => 'secret']`), or a `ClientOptions` object.
+- **JS/TS**: `Client.connect(optionsOrDsn?: ClientOptions | string): Client` plus top-level exported `connect(optionsOrDsn?: ClientOptions | string): Client`.
+- **Go**: `coordinatordb.Connect(dsn string) (*Client, error)` and `coordinatordb.NewClient(opts *Options) (*Client, error)`.
+- **Rust**: `Client::connect(dsn: &str) -> Result<Client>`, `Client::from_options(opts: Options) -> Result<Client>`, and `Client::with_transport(opts: Options, transport: Arc<dyn Transport>) -> Result<Client>`.
+
+#### Lifecycle & Health/Info on `Client`
+- **Lifecycle & inspection**: `close()`, `isClosed()`, `config()`, `transport()`.
+- **Health & server info**:
+  - `ping() -> PingResult` — performs health check per Section 1.4 and returns `PingResult` (`ok`, `message`, `latencyMs` / `latency`, `endpoint`).
+  - `version() -> string` — executes `SELECT version()` and returns the CoordinatorDB server version string.
+
+#### Immutable Scoped Client Modifiers (`with*`)
+Clients support immutable, zero-overhead scoped clones for multi-tenant databases, read replicas, per-call timeouts, tracing headers, observability hooks, and lossless binary string decoding:
+- `withDatabase(db)` — override target database.
+- `withReadOnly(bool = true)` — toggle read-only mode (`GET` queries / `BEGIN READ ONLY`).
+- `withTimeout(ms / duration)` — override per-request query/socket timeout.
+- `withHeaders(headers)` / `withHeader(name, value)` — merge/override custom headers case-insensitively without mutating parent headers.
+- `withHook(hook)` — attach lifecycle observability hooks (`onBeforeRequest`, `onAfterResponse`, `onError`; Section 9.6) without mutating parent hooks, auto-redacting `Authorization`.
+- `withRawStrings(bool = true)` — decode `String` / `FixedString(N)` columns as lossless raw binary bytes without needing a per-call `RequestOptions` object.
+- **PHP-specific**: `withBigIntUInt64(bool = true)` — decode `UInt64` values as arbitrary-precision string/BigInt representations when needed.
+
+Because of `with*` scoping, 95% of calls never need a `RequestOptions` object at all:
+
+```php
+$db = Client::connect('coordinatordb://app:secret@127.0.0.1:24702/app');
+$analytics = $db->withDatabase('analytics')->withReadOnly()->withTimeout(5_000);
+$rows = $analytics->query('SELECT * FROM events WHERE kind = ?', ['buy'])->all();
+```
+
+#### Shared Connection Pool & Non-Owning Close Semantics
+- Every `with*` modifier MUST return a new immutable `Client` sharing the **single underlying HTTP transport / connection pool** (and cluster endpoint failover state) as the root client — never creating a second connection pool.
+- Only the root `Client` (created by `connect` / `NewClient` / `from_options`) owns the shared transport pool (alternatively, implementations MAY use atomic reference counting over the shared transport).
+- Calling `close()` on a scoped clone MUST NOT tear down or close the shared transport pool still in use by the root client or sibling clones (non-owning close). Closing the root client releases the underlying pool (or releases the root's reference).
+
+#### Documentation & Quick Start Ergonomics
+- README Quick Starts MUST open with a 1-line `connect('coordinatordb://...')`, demonstrate scoped clones (`withDatabase`, `withReadOnly`, `withTimeout`), and use short direct methods (`query`, `exec`, `insert`, `batch`, `export`, `session`, `transaction`) with **zero** `new *Options(...)` clutter.
+- In PHP 8.2+, optional call parameters SHOULD accept plain arrays or flat named arguments (e.g. `$db->batch('events', columns: ['id', 'kind'], batchSize: 5_000)`, `$db->transaction($fn, retries: 3)`).
+
+### 9.2 Unified `Executor` Interface (`Client`, `Session`, `Tx`)
+
+`Client`, `Session`, and `Tx` all implement the exact same **5-method `Executor` interface / trait**, so application and repository code can accept an `Executor` transparently whether running statelessly, in a stateful session, or inside an ACID transaction:
+
+| # | Method | Return Type | Behavior & Invariants |
+| --- | --- | --- | --- |
+| 1 | `query(sql, params?, options?)` | `QueryResult` | Executes a result-producing statement (`SELECT`, `WITH ... SELECT`, `SHOW`, `DESCRIBE`, `EXPLAIN`, `... RETURNING`, etc.) and returns an O(1) lazy streaming `QueryResult`. |
+| 2 | `exec(sql, params?, options?)` | `ExecResult` | Executes DDL/DML and drains the HTTP response body to surface mid-stream `HTTP 200` errors (Section 1.3), returning `ExecResult`. |
+| 3 | `insert(table, data, format?, options?)` | `InsertResult` | Inserts into `table` (ALWAYS quoted via `quoteIdentifier`, Section 5.1.1). Accepts **either** row arrays/iterables/generators (streaming in O(1) memory via `Format::SqlValues` default or `Format::Tsv`, safely quoting identifiers) **or** raw formatted bytes/streams (`Parquet`, `JsonLines`, `Csv`, `ArrowStream`, `Xlsx`, or any input format in [`formats.json`](formats.json)). |
+| 4 | `batch(target, ...)` | `Batch` | Opens an O(1)-memory streaming chunked batch builder targeting either a table name (`'events'`, quoted via `quoteIdentifier`) or a full `INSERT INTO ...` statement. `Batch` exposes `append`, `appendAssoc` / `appendObject`, `flush`, `send() -> InsertResult`, `abort`, and `rowsSent`. |
+| 5 | `export(sql, format, params?, options?)` | `ExportResult` | Streams any of the 23 output formats in [`formats.json`](formats.json) without buffering the full payload in memory, returning `ExportResult`. |
+
+#### Parameter Auto-Detection (PHP & JS/TS)
+To eliminate separate positional vs. named execution methods, `query()`, `exec()`, and `export()` inspect `params` automatically:
+- **Sequential list / array** (`array_is_list` in PHP, `Array.isArray` in JS/TS) → positional `?` placeholders substituted client-side via Section 5.2 SQL literal encoding.
+- **Associative array / plain object** → HTTP `param_<name>` named parameters encoded per Section 5.3.
+- **Optional per-call options** (`RequestOptions`, plain options object/array, or PHP 8.2 named arguments) support one-off overrides (`database`, `readOnly`, `timeoutMs`, `headers`, `rawStrings`, `bigIntUInt64`) as well as explicit `params` (named) + `args` (positional) when a single statement mixes both binding styles.
+
+#### Language-Idiomatic Signatures (Go & Rust)
+- **Go**:
+  - `Executor` interface implemented identically by `*Client`, `*Session`, and `*Tx`:
+    - `Query(ctx context.Context, sql string, opts ...QueryOption) (*QueryResult, error)`
+    - `Exec(ctx context.Context, sql string, opts ...QueryOption) (*ExecResult, error)`
+    - `Insert(ctx context.Context, table string, data any, opts ...InsertOption) (*InsertResult, error)`
+    - `Batch(ctx context.Context, target string, opts ...BatchOption) (*Batch, error)`
+    - `Export(ctx context.Context, sql string, format Format, opts ...QueryOption) (*ExportResult, error)`
+  - Functional options: `WithArgs(...)`, `WithParam(name, value)`, `WithParams(map)`, `WithReadOnly()`, `WithTimeout(d)`, `WithHeader(k, v)`, `WithHeaders(m)`, `WithDatabase(db)`, `WithFormat(fmt)`, `WithRawStrings()`.
+- **Rust**:
+  - `Executor` trait implemented identically by `Client`, `Session`, and `Tx`:
+    - `query(sql)`, `exec(sql)`, `insert(table, data)`, `batch(target)`, `export(sql, format)` return fluent builders (implementing `IntoFuture` or `.send().await`) supporting `.args(...)`, `.params(...)`, `.options(...)`, and `.format(...)`, resolving to `QueryResult`, `ExecResult`, `InsertResult`, `Batch`, and `ExportResult`.
+
+### 9.3 Rich Result Objects & `ResponseMeta`
+
+Every `query`, `exec`, `insert`, and `export` returns a typed result object carrying `ResponseMeta` via `meta()`:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `endpoint` | `string` | Base URL of the responding CoordinatorDB node (e.g. `http://127.0.0.1:24702`). |
+| `durationMs` / `duration` | number / duration | End-to-end elapsed time of the request/execution. |
+| `httpStatus` | `int` | HTTP status code returned by the server (e.g. `200`). |
+| `inTransaction` | optional `bool` | Parsed from `X-CoordinatorDB-In-Transaction` (`true`/`false` inside sessions; absent/null on stateless requests). |
+
+#### Result Types
+
+- **`QueryResult`** (O(1) lazy streaming cursor + ergonomic collectors; collectors automatically close the stream on completion or error):
+  - Streaming iteration: `Iterator` / `foreach` (PHP), `AsyncIterable` / `for await` (JS/TS), `Next()` + `Scan(...)` (Go), `next_row()` / `Stream` (Rust).
+  - `all()` — materialize all remaining rows.
+  - `one()` — expect **exactly 1** row; return/throw `NO_ROWS` if 0 rows or `TOO_MANY_ROWS` if >1 row.
+  - `first()` — return the first row, or `null` / `None` / `(zero, false)` when 0 rows (cleanly closing any remaining stream).
+  - `scalar()` — return column 0 of the single row (failing with `NO_ROWS` if 0 rows).
+  - `column(nameOrIdx)` — collect all values of a single column by name or 0-based index.
+  - `columns()` — ordered column names; `columnTypes()` — parsed `ColumnType` descriptors; `meta()` — `ResponseMeta`; `close()` — release stream/connection.
+  - Typed row mapping:
+    - **PHP**: `as(DTO::class)`.
+    - **Go**: package-level generics `All[T](res)`, `One[T](res)`, `First[T](res)`, `Scalar[T](res)`, `Column[T](res, col)`.
+    - **JS/TS & Rust**: generic `<T>` (`query<T>(...)` / `all<T>()` / `one<T>()` / `first<T>()` / `scalar<T>()`).
+- **`ExecResult`**: exposes `endpoint`, `durationMs` / `duration`, `httpStatus`, `inTransaction`, and `meta(): ResponseMeta`.
+- **`InsertResult`**: exposes `rowsSent`, `batches`, `durationMs` / `duration`, `endpoint`, and `meta(): ResponseMeta`.
+- **`ExportResult`**: exposes `stream()`, `bytes()`, `saveTo(path)` (ONLY where a filesystem exists; **NOT** in JS `/web`), `writeTo(writer)`, `meta(): ResponseMeta`, and `close()`.
+- **`PingResult`** (Section 1.4, returned by `client.ping()`): `{ ok, message, latencyMs / latency, endpoint }`.
+
+### 9.4 Typed Server Error Hierarchy
+
+Every server error inherits from or wraps the base `CoordinatorError` / `CoordinatorException` with full numeric `ErrorCode` metadata (`code`, `name`, `message`, `raw`, `httpStatus`, `inTransaction`, `category`, `isRetryable()`, `hasCode(code)`). In addition, clients MUST classify every server error deterministically into one of the typed subtypes below, evaluated in **strict top-to-bottom precedence**:
+
+| Precedence | Subtype ID | Match Rule (Server Code / HTTP Status) | Representative Codes & Meaning |
+| --- | --- | --- | --- |
+| 1 | `authentication` | `code ∈ {5007, 5008}` OR `httpStatus == 401` | `5007` `AUTHENTICATION_REQUIRED`, `5008` `AUTHENTICATION_FAILED` |
+| 2 | `permission` | `code ∈ {1017, 1106}` OR `httpStatus == 403` | `1017` `READ_ONLY`, `1106` `ACCESS_DENIED` |
+| 3 | `transaction_conflict` | `code == 1110` OR `httpStatus == 409` | `1110` `TRANSACTION_CONFLICT` (MVCC write conflict; retry transaction) |
+| 4 | `constraint_violation` | `4000 <= code <= 4999` (`constraint` category) | `4000` `CONSTRAINT_VIOLATION`, `4004` `CHECK_VIOLATION`, `4005` `UNIQUE_VIOLATION`, `4006` `FOREIGN_KEY_VIOLATION` |
+| 5 | `rate_limit` | `code == 1091` OR `6000 <= code <= 6999` (`resource_limit` category, e.g. `6001..6009`) OR `httpStatus ∈ {503, 504}` | `1091` `TOO_MANY_PARTS`, `6001..6009` (`TOO_MANY_QUERIES`, `TOO_MANY_CONNECTIONS`, `TIMEOUT_EXCEEDED`, async insert queue/timeout, memory limits), raw HTTP `503`/`504` |
+| 6 | `cluster_failover` | `code ∈ {5009, 5010, 5011}` | `5009` `NO_METASTORE_QUORUM`, `5010` `NOT_METASTORE_LEADER`, `5011` `SHARD_FAILOVER_IN_PROGRESS` |
+| 7 | `sql` | Remaining `1000 <= code <= 1999` | `1001` `SYNTAX_ERROR`, `1002` `UNKNOWN_TABLE`, `1003` `UNKNOWN_COLUMN`, `1018` `TYPE_MISMATCH`, etc. |
+| 8 | `coordinator` | Any other server error | `2000..2999` (`format`), `3000..3999` (`io`), remaining `5000..5999` (`server`, e.g. `5004` `INTERNAL_ERROR`), unparsed proxy responses (e.g. HTTP `502 Bad Gateway`) |
+
+Client-side and transport failures map to two non-server subtypes:
+- **`connection`**: transport, DNS, TCP/TLS dial, socket timeout, and mid-stream EOF errors (exposing `dialFailed` and `timedOut` indicators for failover decisions).
+- **`client`**: client lifecycle, configuration, and cursor contract errors (`NO_ROWS`, `TOO_MANY_ROWS`, `CLOSED`, `INVALID_CONFIG`, `SESSION_BUSY`).
+
+All 20 golden conformance vectors for server error subtype classification live in [`conformance.json`](conformance.json) under `"error_subtypes"`.
+
+### 9.5 Scoped Sessions, Transactions & Savepoints
+
+Sessions and transactions are created directly on `Client` (and nested transactions on `Session`), inheriting any active `with*` scope (database, read-only, timeout, headers, hooks, raw strings).
+
+#### Direct Session & Transaction Methods on `Client`
+- **`session(fn, ...)`**: opens a stateful `Session`, invokes `fn(session)`, returns `fn`'s result, and **ALWAYS** closes the session (`POST /?session_id=<id>&session_close=1`) in `finally` / `defer` / drop-guard — even on exceptions or panics.
+- **`openSession(...) -> Session`**: opens a manual stateful `Session` handle whose `close()` is owned by the caller.
+- **`transaction(fn, ...)`**: scoped ACID transaction callback:
+  1. Executes `BEGIN` (or `BEGIN READ ONLY` when `readOnly` is active).
+  2. Invokes `fn(tx)`.
+  3. Executes `COMMIT` on normal completion, or best-effort `ROLLBACK` on error/panic (re-throwing/returning the original error).
+  4. Closes owned sessions on completion.
+  5. When `retries > 0`, automatically re-runs the entire callback from `BEGIN` with exponential backoff + jitter whenever `TransactionConflict` (`1110` / HTTP `409`) occurs.
+- **`beginTransaction(...) -> Tx`**: starts a manual interactive `Tx` handle whose `commit()` / `rollback()` is owned by the caller.
+
+#### `Session` Surface (implements `Executor`)
+- **Unified `Executor` methods**: `query`, `exec`, `insert`, `batch`, `export` (bound to this session).
+- **Nested transactions**: `transaction(fn, ...)` and `beginTransaction(...)` (borrowing this session without closing it on commit/rollback).
+- **Typed session state & prepared statements** (all quoting identifiers via `quoteIdentifier` and values via Section 5.2 SQL literals):
+  - `useDatabase(db)` → `USE <quoted_db>`
+  - `set(setting, value)` → `SET <quoted_setting> = <sql_literal>`
+  - `prepare(name, sql)` → `PREPARE <quoted_name> AS <sql>`
+  - `executePrepared(name, args?)` → `EXECUTE <quoted_name> [(<sql_literals...>)]`
+  - `deallocate(name)` → `DEALLOCATE PREPARE <quoted_name>`
+- **Lifecycle & inspection**: `id()`, `inTransaction()`, `isClosed()`, `close()` (closes any active streaming cursor first per Section 3.6 before sending `POST /?session_id=<id>&session_close=1`).
+
+#### `Tx` Surface (implements `Executor`)
+- **Unified `Executor` methods**: `query`, `exec`, `insert`, `batch`, `export` (bound to this transaction).
+- **Savepoints** (reject empty or whitespace-only `name` and quote `name` via `quoteIdentifier`):
+  - **PHP & JS/TS**: `savepoint(name, fn?)` — passing `fn` executes `SAVEPOINT <quoted>`, invokes `fn(tx)`, runs `RELEASE SAVEPOINT <quoted>` on success, or runs `ROLLBACK TO SAVEPOINT <quoted>` on exception and propagates the original error; omitting `fn` creates a manual savepoint. Pair with `rollbackTo(name)` and `releaseSavepoint(name)`.
+  - **Go & Rust**: `Savepoint` / `WithSavepoint` + `RollbackTo` / `ReleaseSavepoint` (Go); `savepoint` / `with_savepoint` + `rollback_to` / `release_savepoint` (Rust).
+- **Transaction control & inspection**:
+  - `commit()` — executes `COMMIT` (and closes owned session on success; per Section 3.5, MUST NOT mark a borrowed session's `Tx` closed if `COMMIT` fails so subsequent `rollback()` still works cleanly).
+  - `rollback()` — executes `ROLLBACK` (and closes owned session).
+  - `sessionId()` — underlying session identifier.
+  - `inTransaction()` — current server-reported transaction state.
+
+### 9.6 Lifecycle Observability Hooks & Platform Guarantees
+
+#### Lifecycle Observability Hooks
+Clients support pluggable observability hooks configured on options or attached immutably via `client.withHook(hook)` (multiple hooks execute in registration order):
+- **`onBeforeRequest(event)`**: invoked immediately before dispatching an HTTP request (`method`, `endpoint`, `path`, `database`, `sql`, `readOnly`, `sessionId`, `headers`). `Authorization` headers MUST be redacted automatically before exposure to hooks so credentials are never leaked.
+- **`onAfterResponse(event)`**: invoked when a successful HTTP response header/body completes (`endpoint`, `httpStatus`, `durationMs` / `duration`, `inTransaction`, plus request context).
+- **`onError(event)`**: invoked when a request fails with a transport or server error (`error`, `endpoint`, `httpStatus`, `durationMs` / `duration`, plus request context).
+
+Hook callbacks MUST be isolated against panics/exceptions so a faulty hook NEVER breaks connection cleanup, session closing, or transaction rollback guarantees.
+
+#### Preserved Hardened v2 Infrastructure & Platform Guarantees
+- **Contract registries**: All SDKs MUST stay verified against all **147** error codes in [`error_codes.json`](error_codes.json), all **23** formats in [`formats.json`](formats.json), and all test vectors (including all **20** `error_subtypes` vectors) in [`conformance.json`](conformance.json).
+- **Zero third-party runtime dependencies** in PHP (`composer.json`), JS/TS (`package.json`), and Go (`go.mod`) — standard library / runtime built-ins only.
+- **JS/TS `/web` entrypoint** MUST contain **zero `node:*` imports** and MUST omit filesystem-only helpers (`ExportResult.saveTo`).
+- **PHP 8.2+ `unread_bytes` stream fidelity**: `HttpByteStream::readRawSocket()` and `SocketHttpTransport::isPooledSocketAlive()` MUST account for `stream_get_meta_data()['unread_bytes']` alongside `stream_select()` so buffered TLS/chunked bytes never stall or truncate reads.
+- **Standard driver compatibility**: Go `database/sql` (`driver_sql.go` + `stdlib/`) and JDBC 4.2 (`coordinatordb-jdbc`) stay 100% compatible with their standard driver contracts.
+
+### 9.7 Cross-Language Idiom Matrix
+
+| Concept | PHP (`coordinatordb-php`) | JS/TS (`coordinatordb-js`) | Go (`coordinatordb-go`) | Rust (`coordinatordb-rs`) | JDBC (`coordinatordb-jdbc`) |
+| --- | --- | --- | --- | --- | --- |
+| Entrypoint | `Client::connect($dsnOrArrayOrOpts)` | `Client.connect(optsOrDsn)` / `connect(...)` | `Connect(dsn)` / `NewClient(opts)` | `Client::connect(dsn)` / `Client::from_options(opts)` / `Client::with_transport(...)` | `DriverManager.getConnection("jdbc:coordinatordb://...")` |
+| Lifecycle & Health | `close()`, `isClosed()`, `config()`, `transport()`, `ping()`, `version()` | `close()`, `isClosed()`, `config()`, `transport()`, `ping()`, `version()` | `Close()`, `IsClosed()`, `Config()`, `Transport()`, `Ping(ctx)`, `Version(ctx)` | `close()`, `is_closed()`, `config()`, `transport()`, `ping()`, `version()` | `close()`, `isClosed()`, `isValid(timeout)`, `getDatabaseProductVersion()` |
+| Scoped Clones (`with*`) | `withDatabase`, `withReadOnly`, `withTimeout`, `withHeaders`, `withHeader`, `withHook`, `withRawStrings`, `withBigIntUInt64` | `withDatabase`, `withReadOnly`, `withTimeout`, `withHeaders`, `withHeader`, `withHook`, `withRawStrings` | `WithDatabase`, `WithReadOnly`, `WithTimeout`, `WithHeaders`, `WithHeader`, `WithHook`, `WithRawStrings` | `with_database`, `with_read_only`, `with_timeout`, `with_headers`, `with_header`, `with_hook`, `with_raw_strings` | Connection setters (`setCatalog`, `setReadOnly`, `setNetworkTimeout`) |
+| `Executor` (5 methods on `Client`, `Session`, `Tx`) | `query`, `exec`, `insert`, `batch`, `export` | `query`, `exec`, `insert`, `batch`, `export` | `Query`, `Exec`, `Insert`, `Batch`, `Export` | `query`, `exec`, `insert`, `batch`, `export` | `Statement` / `PreparedStatement` (`executeQuery`, `executeUpdate`, `addBatch`/`executeBatch`) |
+| Sessions on `Client` | `session($fn, ...)`, `openSession(...)` | `session(fn, opts?)`, `openSession(opts?)` | `Session(ctx, fn, opts...)`, `OpenSession(ctx, opts...)` | `session(fn, ...)`, `open_session(...)` | `java.sql.Connection` session lifecycle |
+| `Session` Surface | `Executor` + `transaction`, `beginTransaction`, `useDatabase`, `set`, `prepare`, `executePrepared`, `deallocate`, `id`, `inTransaction`, `isClosed`, `close` | `Executor` + `transaction`, `beginTransaction`, `useDatabase`, `set`, `prepare`, `executePrepared`, `deallocate`, `id`, `inTransaction`, `isClosed`, `close` | `Executor` + `Transaction`, `BeginTransaction`, `UseDatabase`, `Set`, `Prepare`, `ExecutePrepared`, `Deallocate`, `ID`, `InTransaction`, `IsClosed`, `Close` | `Executor` + `transaction`, `begin_transaction`, `use_database`, `set`, `prepare`, `execute_prepared`, `deallocate`, `id`, `in_transaction`, `is_closed`, `close` | `java.sql.Connection` (`setCatalog`, `prepareStatement`, `close`) |
+| Transactions on `Client` / `Session` | `transaction($fn, ...)`, `beginTransaction(...)` | `transaction(fn, opts?)`, `beginTransaction(opts?)` | `Transaction(ctx, fn, opts...)`, `BeginTransaction(ctx, opts...)` | `transaction(fn, ...)`, `begin_transaction(...)` | `setAutoCommit(false)`, `commit()`, `rollback()` |
+| `Tx` Surface | `Executor` + `savepoint($name, $fn?)`, `rollbackTo`, `releaseSavepoint`, `commit`, `rollback`, `sessionId`, `inTransaction` | `Executor` + `savepoint(name, fn?)`, `rollbackTo`, `releaseSavepoint`, `commit`, `rollback`, `sessionId`, `inTransaction` | `Executor` + `Savepoint`, `WithSavepoint`, `RollbackTo`, `ReleaseSavepoint`, `Commit`, `Rollback`, `SessionID`, `InTransaction` | `Executor` + `savepoint`, `with_savepoint`, `rollback_to`, `release_savepoint`, `commit`, `rollback`, `session_id`, `in_transaction` | `setSavepoint`, `rollback(sp)`, `releaseSavepoint`, `commit`, `rollback` |
+| Params & Options | List → `?`; assoc → `param_*`; optional `RequestOptions`, array, or PHP 8.2 named args | Array → `?`; object → `param_*`; optional trailing `RequestOptions` | Functional opts: `WithArgs`, `WithParam(s)`, `WithReadOnly`, `WithTimeout`, `WithHeader(s)`, `WithDatabase`, `WithFormat`, `WithRawStrings` | Fluent builders: `.args(...)`, `.params(...)`, `.options(...)`, `.format(...)` | `PreparedStatement` `?` placeholders |
+| `QueryResult` | `foreach`, `all`, `one`, `first`, `scalar`, `column`, `as(DTO::class)`, `columns`, `columnTypes`, `meta`, `close` | `for await`, `all<T>`, `one<T>`, `first<T>`, `scalar<T>`, `column`, `columns`, `columnTypes`, `meta`, `close` | `Next`/`Scan`, `All`, `One`, `First`, `Scalar`, `Column`, `Columns`, `ColumnTypes`, `Meta`, `Close` + generic `All[T]`, `One[T]`, `First[T]`, `Scalar[T]`, `Column[T]` | `next_row`, `all<T>`, `one<T>`, `first<T>`, `scalar<T>`, `column`, `columns`, `column_types`, `meta`, `close` | `java.sql.ResultSet` |
+| Result Types | `ExecResult`, `InsertResult`, `ExportResult` (`meta(): ResponseMeta`), `PingResult` | `ExecResult`, `InsertResult`, `ExportResult` (`meta(): ResponseMeta`), `PingResult` | `*ExecResult`, `*InsertResult`, `*ExportResult` (`Meta() ResponseMeta`), `*PingResult` | `ExecResult`, `InsertResult`, `ExportResult` (`meta() -> &ResponseMeta`), `PingResult` | `int` / `long` update counts & streams |
+| Typed Errors | `*Exception` subclasses (`AuthenticationException`, `PermissionException`, `TransactionConflictException`, `ConstraintViolationException`, `RateLimitException`, `ClusterFailoverException`, `SqlException`, `CoordinatorException`, `ConnectionException`, `ClientException`) | `*Error` subclasses (`AuthenticationError`, `PermissionError`, `TransactionConflictError`, `ConstraintViolationError`, `RateLimitError`, `ClusterFailoverError`, `SqlError`, `CoordinatorError`, `ConnectionError`, `ClientError`) | `*ServerError` with `Subtype()` + typed wrappers/sentinels (`errors.As` / `IsAuthenticationError`, `IsPermissionError`, `IsTransactionConflictError`, `IsConstraintViolationError`, `IsRateLimitError`, `IsClusterFailoverError`, `IsSQLError`, `*ConnectionError`, `*ClientError`) | `Error` enum / `ServerError::subtype()` (`ErrorSubtype::Authentication`, `Permission`, `TransactionConflict`, `ConstraintViolation`, `RateLimit`, `ClusterFailover`, `Sql`, `Coordinator`) + `Connection`, `Client` | `SQLException` with `getErrorCode()` + SQLState mapping |
+| Hooks | `Hooks` (`onBeforeRequest`, `onAfterResponse`, `onError`) | `ClientHooks` (`onBeforeRequest`, `onAfterResponse`, `onError`) | `Hooks` struct (`OnBeforeRequest`, `OnAfterResponse`, `OnError`) | `Hooks` trait/struct (`on_before_request`, `on_after_response`, `on_error`) | Standard JDBC / `Transport` wrapper |
