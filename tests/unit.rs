@@ -235,16 +235,19 @@ impl Transport for MockTxTransport {
         let sql = req.sql.clone();
         self.sqls.lock().unwrap().push(sql.clone());
         let fail_commit = sql == "COMMIT"
-            && self
-                .fail_commit_once
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                    if v > 0 {
-                        Some(v - 1)
-                    } else {
-                        None
-                    }
-                })
-                .is_ok();
+            && loop {
+                let cur = self.fail_commit_once.load(Ordering::SeqCst);
+                if cur == 0 {
+                    break false;
+                }
+                if self
+                    .fail_commit_once
+                    .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    break true;
+                }
+            };
         Box::pin(async move {
             if fail_commit {
                 return Err(Error::Server(parse_server_error(
