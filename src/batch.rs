@@ -17,7 +17,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::error::{Error, Result};
 use crate::format::Format;
-use crate::options::BatchOptions;
+use crate::options::{validate_query_id, validate_settings, BatchOptions};
 use crate::rows::{InsertResult, OnCloseHook};
 use crate::sql::{
     extract_insert_column_list, format_sql_literal, leading_keyword, normalize_batch_insert_sql,
@@ -37,6 +37,37 @@ pub(crate) type BatchAbortSlot = Arc<Mutex<Option<AbortHandle>>>;
 
 /// Streaming batch inserter created via [`crate::Client::batch`], [`crate::Session::batch`],
 /// [`crate::Tx::batch`], or [`crate::Executor::batch`].
+///
+/// Appended rows are buffered up to [`BatchOptions::batch_size`] (or 64 KiB) and streamed over a
+/// single chunked HTTP `POST` request in O(1) memory. Call [`Batch::send`] to flush remaining rows
+/// and await server confirmation, or [`Batch::abort`] to cancel mid-stream.
+///
+/// # Examples
+///
+/// ```no_run
+/// use coordinatordb::{BatchOptions, Client, Decimal, Value};
+///
+/// # async fn example(db: &Client) -> coordinatordb::Result<()> {
+/// let mut batch = db.batch(
+///     "events",
+///     BatchOptions::default()
+///         .with_columns(["id", "kind", "amount"])
+///         .with_batch_size(1_000),
+/// )?;
+/// for id in 1u64..=100 {
+///     batch
+///         .append(&[
+///             Value::Uint(id),
+///             Value::from("click"),
+///             Value::Decimal(Decimal::parse("1.25")?),
+///         ])
+///         .await?;
+/// }
+/// let res = batch.send().await?;
+/// assert_eq!(res.rows_sent, 100);
+/// # Ok(())
+/// # }
+/// ```
 pub struct Batch {
     transport: Arc<dyn Transport>,
     database: String,
@@ -46,6 +77,8 @@ pub struct Batch {
     expected_cols: Option<usize>,
     batch_size: usize,
     headers: BTreeMap<String, String>,
+    settings: BTreeMap<String, String>,
+    query_id: Option<String>,
     timeout: Option<std::time::Duration>,
     session: Option<SessionParams>,
     on_in_tx: Option<InTxCallback>,
@@ -122,6 +155,8 @@ impl Batch {
         force_table_name: bool,
         opts: BatchOptions,
         headers: BTreeMap<String, String>,
+        settings: BTreeMap<String, String>,
+        query_id: Option<String>,
         session: Option<SessionParams>,
         on_in_tx: Option<InTxCallback>,
         on_close: Option<OnCloseHook>,
@@ -132,6 +167,10 @@ impl Batch {
                 "Batch supports Format::SqlValues or Format::Tsv, got {} (use insert_with for arbitrary formats)",
                 opts.format
             )));
+        }
+        validate_settings(&settings)?;
+        if let Some(qid) = query_id.as_deref() {
+            validate_query_id(qid)?;
         }
         let resolved_sql = resolve_batch_target_sql(target, &opts.columns, force_table_name)?;
         let insert_query = normalize_batch_insert_sql(&resolved_sql, opts.format)?;
@@ -147,6 +186,8 @@ impl Batch {
             expected_cols,
             batch_size: opts.batch_size.max(1),
             headers,
+            settings,
+            query_id,
             timeout: opts.timeout,
             session,
             on_in_tx,
@@ -295,6 +336,7 @@ impl Batch {
             duration: self.started_at.elapsed(),
             http_status: resp.status,
             in_transaction: resp.in_transaction,
+            query_id: resp.query_id,
         };
         Ok(InsertResult::new(
             self.total_rows,
@@ -361,6 +403,8 @@ impl Batch {
             session: self.session.clone(),
             timeout: self.timeout,
             headers: self.headers.clone(),
+            settings: self.settings.clone(),
+            query_id: self.query_id.clone(),
             body,
         };
         let transport = Arc::clone(&self.transport);
@@ -406,6 +450,7 @@ impl Batch {
                 status: 200,
                 endpoint: String::new(),
                 in_transaction: None,
+                query_id: self.query_id.clone(),
             });
         };
         if let Some(slot) = &self.abort_slot {

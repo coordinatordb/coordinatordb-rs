@@ -32,6 +32,39 @@ use crate::tx::Tx;
 /// - [`Executor::insert`] / [`Executor::insert_with`] → [`InsertResult`]
 /// - [`Executor::batch`] → [`Batch`]
 /// - [`Executor::export`] / [`Executor::export_with`] → [`ExportResult`]
+///
+/// # Examples
+///
+/// ```no_run
+/// use coordinatordb::{Client, Executor, RequestOptions, Result, SessionOptions, TxOptions};
+///
+/// async fn find_user_name(db: &dyn Executor, id: u64) -> Result<Option<String>> {
+///     let row = db
+///         .query_with(
+///             "SELECT name FROM users WHERE id = {id:UInt64}",
+///             RequestOptions::default().with_param("id", id),
+///         )
+///         .await?
+///         .first()
+///         .await?;
+///     row.map(|r| r.get_by_name::<String>("name")).transpose()
+/// }
+///
+/// # async fn example(client: &Client) -> Result<()> {
+/// let _ = find_user_name(client, 1).await?;
+/// client
+///     .session(SessionOptions::default(), |sess| async move {
+///         find_user_name(&sess, 1).await
+///     })
+///     .await?;
+/// client
+///     .transaction(TxOptions::default(), |tx| async move {
+///         find_user_name(&tx, 1).await
+///     })
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
 pub trait Executor: Send + Sync {
     /// Executes a result-producing SQL query and returns an O(1)-memory streaming [`QueryResult`].
     fn query<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<QueryResult>> {

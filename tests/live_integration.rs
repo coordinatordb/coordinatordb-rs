@@ -18,8 +18,9 @@ use bytes::Bytes;
 use coordinatordb::tsv::ByteStream;
 use coordinatordb::{
     Auth, BatchOptions, Client, CoordinatorDate, CoordinatorDateTime, CoordinatorTime, Decimal,
-    Error, ErrorCode, Executor, Format, Hooks, InsertData, InsertOptions, Options, RequestOptions,
-    ServerErrorKind, SessionOptions, TxOptions, Uuid, Value,
+    Error, ErrorCode, Executor, Format, FromRow, Hooks, InsertData, InsertOptions, Options,
+    RequestOptions, Row, ServerErrorKind, SessionOptions, SqlBuilder, SqlFragment, TxOptions, Uuid,
+    Value,
 };
 use futures_core::Stream;
 
@@ -1516,4 +1517,433 @@ async fn live_scenario5_variant3_scoped_client_executor_sessions_tx_hooks_and_co
     assert!(root.ping().await.unwrap().ok);
     root.close().await.unwrap();
     assert!(root.is_closed());
+}
+
+#[tokio::test]
+async fn live_settings_async_insert_query_id_compression_and_typed_query_as() {
+    let Some(srv) = LiveServer::start(None).await else {
+        return;
+    };
+
+    let observed_qids = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+    let observed_hook = Arc::clone(&observed_qids);
+    let root = Client::connect(&format!("coordinatordb://{}/default", srv.addr))
+        .unwrap()
+        .with_hook(Hooks::new().on_after_response(move |ev| {
+            observed_hook.lock().unwrap().push(ev.query_id.clone());
+        }));
+
+    root.exec(
+        "CREATE TABLE live_events (
+            id UInt64,
+            kind String,
+            amount Decimal(12, 2)
+        ) ORDER BY (kind, id)",
+    )
+    .await
+    .unwrap();
+
+    // 1. Live `with_setting` + `with_query_id` + `with_compression`
+    let scoped = root
+        .with_setting("max_workers", 2)
+        .with_query_id("live-qid-42")
+        .with_compression(true);
+
+    // 2. Live `async_insert=1&wait_for_async_insert=1` via InsertOptions & BatchOptions
+    let ins_res = scoped
+        .insert_with(
+            "live_events",
+            vec![
+                vec![
+                    Value::Uint(1),
+                    Value::from("buy"),
+                    Value::Decimal(Decimal::parse("10.50").unwrap()),
+                ],
+                vec![
+                    Value::Uint(2),
+                    Value::from("buy"),
+                    Value::Decimal(Decimal::parse("20.25").unwrap()),
+                ],
+            ],
+            InsertOptions::default()
+                .with_columns(["id", "kind", "amount"])
+                .with_setting("async_insert", true)
+                .with_setting("wait_for_async_insert", true)
+                .with_query_id("ins-qid-1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ins_res.rows_sent, 2);
+    assert_eq!(ins_res.meta().query_id.as_deref(), Some("ins-qid-1"));
+
+    let mut batch = scoped
+        .batch(
+            "live_events",
+            BatchOptions::default()
+                .with_columns(["id", "kind", "amount"])
+                .with_setting("async_insert", true)
+                .with_setting("wait_for_async_insert", true),
+        )
+        .unwrap();
+    batch
+        .append(&[
+            Value::Uint(3),
+            Value::from("refund"),
+            Value::Decimal(Decimal::parse("5.00").unwrap()),
+        ])
+        .await
+        .unwrap();
+    let batch_res = batch.send().await.unwrap();
+    assert_eq!(batch_res.rows_sent, 1);
+    assert_eq!(batch_res.meta().query_id.as_deref(), Some("live-qid-42"));
+
+    // 3. Query with `with_compression(true)` + `with_query_id` + `with_setting`
+    let qr = scoped
+        .with_read_only(true)
+        .query("SELECT kind, count() AS n, sum(amount) AS total FROM live_events GROUP BY kind ORDER BY kind")
+        .await
+        .unwrap();
+    assert_eq!(qr.meta().query_id.as_deref(), Some("live-qid-42"));
+
+    // Always-available zero-dep FromRow hydration
+    #[derive(Debug, PartialEq, Eq)]
+    struct ManualStats {
+        kind: String,
+        n: u64,
+        total: Decimal,
+    }
+    impl FromRow for ManualStats {
+        fn from_row(row: &Row) -> coordinatordb::Result<Self> {
+            Ok(Self {
+                kind: row.get_by_name("kind")?,
+                n: row.get_by_name("n")?,
+                total: row.get_by_name("total")?,
+            })
+        }
+    }
+    let manual = qr.all_from_row::<ManualStats>().await.unwrap();
+    assert_eq!(
+        manual,
+        vec![
+            ManualStats {
+                kind: "buy".into(),
+                n: 2,
+                total: Decimal::parse("30.75").unwrap(),
+            },
+            ManualStats {
+                kind: "refund".into(),
+                n: 1,
+                total: Decimal::parse("5").unwrap(),
+            },
+        ]
+    );
+
+    // Export with compression enabled
+    let exported = scoped
+        .with_read_only(true)
+        .export("SELECT count() AS c FROM live_events", Format::JsonLines)
+        .await
+        .unwrap();
+    assert_eq!(exported.meta().query_id.as_deref(), Some("live-qid-42"));
+    let exported_bytes = exported.bytes().await.unwrap();
+    assert!(!exported_bytes.is_empty());
+
+    // 4. Live session with scoped settings closes cleanly (session_close=1 MUST NOT emit settings!)
+    scoped
+        .session(SessionOptions::default(), |sess| async move {
+            let cnt: u64 = sess
+                .query("SELECT count() FROM live_events")
+                .await?
+                .scalar()
+                .await?;
+            assert_eq!(cnt, 3);
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // 5. Live serde `query_as::<EventStats>` on Client, Session, and Tx
+    #[cfg(feature = "serde")]
+    {
+        #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+        struct EventStats {
+            kind: String,
+            n: u64,
+            total: Decimal,
+        }
+
+        let sql = "SELECT kind, count() AS n, sum(amount) AS total FROM live_events GROUP BY kind ORDER BY kind";
+        let stats: Vec<EventStats> = scoped.with_read_only(true).query_as(sql).await.unwrap();
+        assert_eq!(stats.len(), 2);
+        assert_eq!(stats[0].kind, "buy");
+        assert_eq!(stats[0].n, 2);
+        assert_eq!(stats[0].total, Decimal::parse("30.75").unwrap());
+        assert_eq!(stats[1].kind, "refund");
+        assert_eq!(stats[1].n, 1);
+
+        let filtered: Vec<EventStats> = scoped
+            .with_read_only(true)
+            .query_as_with(
+                "SELECT kind, count() AS n, sum(amount) AS total FROM live_events WHERE kind = {k:String} GROUP BY kind",
+                RequestOptions::default().with_param("k", "buy"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].n, 2);
+
+        let tx_stats: Vec<EventStats> = scoped
+            .transaction(TxOptions::default().read_only(true), |tx| async move {
+                tx.query_as(sql).await
+            })
+            .await
+            .unwrap();
+        assert_eq!(tx_stats, stats);
+    }
+
+    assert!(observed_qids
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|q| q.as_deref() == Some("live-qid-42")));
+    assert!(observed_qids
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|q| q.as_deref() == Some("ins-qid-1")));
+}
+
+#[tokio::test]
+async fn live_sql_builder_and_fragments_roundtrip_and_injection_safety() {
+    let Some(srv) = LiveServer::start(None).await else {
+        return;
+    };
+
+    let client = Client::connect(&format!("coordinatordb://{}/default", srv.addr)).unwrap();
+
+    // Tricky table and column names containing spaces, double-quotes, and backslashes
+    let table = r#"weird "tbl" \1"#;
+    let col_id = "id";
+    let col_tag = r#"tag "name""#;
+    let col_note = r#"note\raw"#;
+
+    // 1. Dynamic DDL via SqlBuilder passed directly as `&frag` to `client.exec(&frag)`
+    let create_sql = SqlBuilder::new()
+        .push("CREATE TABLE ")
+        .push_qualified_ident(["default", table])
+        .push(" (")
+        .push_ident(col_id)
+        .push(" UInt64, ")
+        .push_ident(col_tag)
+        .push(" String, ")
+        .push_ident(col_note)
+        .push(" String) ORDER BY ")
+        .push_ident(col_id)
+        .build()
+        .unwrap();
+    client.exec(&create_sql).await.unwrap();
+
+    // 2. Insert rows including classic SQL injection payloads via SqlBuilder + client.exec(&frag)
+    let payload_1 = "admin' OR '1'='1'; DROP TABLE users; --";
+    let payload_2 = r"val\' ; SELECT 1 -- \n";
+
+    let insert_sql = SqlBuilder::new()
+        .push("INSERT INTO ")
+        .push_ident(table)
+        .push(" (")
+        .push_fragment(SqlFragment::join(
+            [
+                SqlFragment::ident(col_id).unwrap(),
+                SqlFragment::ident(col_tag).unwrap(),
+                SqlFragment::ident(col_note).unwrap(),
+            ],
+            ", ",
+        ))
+        .push(") VALUES (")
+        .push_list([Value::Uint(1), Value::from("alpha"), Value::from(payload_1)])
+        .push("), (")
+        .push_list([Value::Uint(2), Value::from("beta"), Value::from(payload_2)])
+        .push("), (")
+        .push_list([Value::Uint(3), Value::from("gamma"), Value::from("plain")])
+        .push(")")
+        .build()
+        .unwrap();
+    client.exec(&insert_sql).await.unwrap();
+
+    // 3. Populated WHERE clause with AND / OR precedence + IN list via `&frag` on `client.query(&frag)`
+    let tag_in = SqlBuilder::new()
+        .push_ident(col_tag)
+        .push(" IN (")
+        .push_list(["alpha", "beta"])
+        .push(")")
+        .build()
+        .unwrap();
+    let or_group = SqlFragment::or([
+        SqlBuilder::new()
+            .push_ident(col_id)
+            .push(" = ")
+            .push_value(1u64)
+            .build()
+            .unwrap(),
+        SqlBuilder::new()
+            .push_ident(col_note)
+            .push(" = ")
+            .push_value(payload_2)
+            .build()
+            .unwrap(),
+    ]);
+    let filtered_sql = SqlBuilder::new()
+        .push("SELECT ")
+        .push_ident(col_id)
+        .push(", ")
+        .push_ident(col_tag)
+        .push(", ")
+        .push_ident(col_note)
+        .push(" FROM ")
+        .push_qualified_ident(["default", table])
+        .push_where([tag_in, SqlFragment::empty(), or_group])
+        .push(" ORDER BY ")
+        .push_ident(col_id)
+        .build()
+        .unwrap();
+
+    let rows = client
+        .query(&filtered_sql)
+        .await
+        .unwrap()
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].get::<u64>(0).unwrap(), 1);
+    assert_eq!(rows[0].get::<String>(1).unwrap(), "alpha");
+    assert_eq!(rows[0].get::<String>(2).unwrap(), payload_1);
+    assert_eq!(rows[1].get::<u64>(0).unwrap(), 2);
+    assert_eq!(rows[1].get::<String>(1).unwrap(), "beta");
+    assert_eq!(rows[1].get::<String>(2).unwrap(), payload_2);
+
+    // 4. Empty WHERE clause returns all 3 rows without emitting a dangling `WHERE`
+    let unfiltered_sql = SqlBuilder::new()
+        .push("SELECT ")
+        .push_ident(col_id)
+        .push(" AS id, ")
+        .push_ident(col_tag)
+        .push(" AS tag FROM ")
+        .push_ident(table)
+        .push_where([SqlFragment::empty()])
+        .push(" ORDER BY ")
+        .push_ident(col_id)
+        .build()
+        .unwrap();
+    let all_ids: Vec<u64> = client
+        .query(&unfiltered_sql)
+        .await
+        .unwrap()
+        .column("id")
+        .await
+        .unwrap();
+    assert_eq!(all_ids, vec![1, 2, 3]);
+
+    // 5. Direct `&frag` with `client.export(&frag, ...)` and `client.query_as::<T>(&frag)`
+    let exported = client
+        .with_read_only(true)
+        .export(&unfiltered_sql, Format::JsonLines)
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert!(!exported.is_empty());
+
+    #[cfg(feature = "serde")]
+    {
+        #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+        struct ItemRow {
+            id: u64,
+            tag: String,
+        }
+        let typed: Vec<ItemRow> = client
+            .with_read_only(true)
+            .query_as(&unfiltered_sql)
+            .await
+            .unwrap();
+        assert_eq!(
+            typed,
+            vec![
+                ItemRow {
+                    id: 1,
+                    tag: "alpha".into(),
+                },
+                ItemRow {
+                    id: 2,
+                    tag: "beta".into(),
+                },
+                ItemRow {
+                    id: 3,
+                    tag: "gamma".into(),
+                },
+            ]
+        );
+    }
+
+    // 6. Direct `&frag` on Session and Tx (including exact round-trip of injection payload lookup)
+    let lookup_injection = SqlBuilder::new()
+        .push("SELECT ")
+        .push_ident(col_id)
+        .push(" FROM ")
+        .push_ident(table)
+        .push(" WHERE ")
+        .push_ident(col_note)
+        .push(" = ")
+        .push_value(payload_1)
+        .build()
+        .unwrap();
+
+    let sess_id: u64 = client
+        .session(SessionOptions::default(), |sess| {
+            let q = lookup_injection.clone();
+            async move { sess.query(&q).await?.scalar().await }
+        })
+        .await
+        .unwrap();
+    assert_eq!(sess_id, 1);
+
+    let tx_count: u64 = client
+        .transaction(TxOptions::default(), |tx| {
+            let q = filtered_sql.clone();
+            let tbl = table.to_string();
+            let cid = col_id.to_string();
+            let ctag = col_tag.to_string();
+            let cnote = col_note.to_string();
+            async move {
+                let ins = SqlBuilder::new()
+                    .push("INSERT INTO ")
+                    .push_ident(&tbl)
+                    .push(" (")
+                    .push_ident(&cid)
+                    .push(", ")
+                    .push_ident(&ctag)
+                    .push(", ")
+                    .push_ident(&cnote)
+                    .push(") VALUES (")
+                    .push_list([Value::Uint(4), Value::from("alpha"), Value::from(payload_2)])
+                    .push(")")
+                    .build()?;
+                tx.exec(&ins).await?;
+                let matched = tx.query(&q).await?.all().await?;
+                Ok(matched.len() as u64)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(tx_count, 3);
+
+    // Cleanup via dynamic DROP TABLE
+    let drop_sql = SqlBuilder::new()
+        .push("DROP TABLE IF EXISTS ")
+        .push_ident(table)
+        .build()
+        .unwrap();
+    client.exec(&drop_sql).await.unwrap();
+    client.close().await.unwrap();
 }

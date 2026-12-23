@@ -4,6 +4,7 @@
 
 use std::fmt;
 use std::io;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Convenient result alias for CoordinatorDB operations.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -738,9 +739,16 @@ pub struct ServerError {
     pub raw: String,
     /// Value of `X-CoordinatorDB-In-Transaction` response header when present.
     pub in_transaction: Option<bool>,
+    /// Parsed `Retry-After` response header delay when present (RFC 9110 delta-seconds or HTTP-date).
+    pub retry_after: Option<Duration>,
 }
 
 impl ServerError {
+    /// Attaches a parsed `Retry-After` delay to this server error.
+    pub fn with_retry_after(mut self, retry_after: Option<Duration>) -> Self {
+        self.retry_after = retry_after;
+        self
+    }
     /// Classifies this server error deterministically into a [`ServerErrorKind`]
     /// following the strict top-to-bottom precedence in `CLIENT_CONTRACT.md` §9.5.
     pub const fn kind(&self) -> ServerErrorKind {
@@ -863,6 +871,21 @@ impl std::error::Error for ServerError {}
 ///
 /// Recognizes the canonical engine exception format:
 /// `CoordinatorDB::Exception [code=<int> name=<UPPER_SNAKE>]: <message>`
+///
+/// # Examples
+///
+/// ```
+/// use coordinatordb::{parse_server_error, ErrorCode, ServerErrorKind};
+///
+/// let err = parse_server_error(
+///     400,
+///     "CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Table default.missing does not exist",
+///     Some(false),
+/// );
+/// assert_eq!(err.code, ErrorCode::UNKNOWN_TABLE);
+/// assert_eq!(err.kind(), ServerErrorKind::Sql);
+/// assert!(err.is_sql());
+/// ```
 pub fn parse_server_error(
     http_status: u16,
     body: &str,
@@ -893,6 +916,7 @@ pub fn parse_server_error(
                         message: msg.to_string(),
                         raw: body.to_string(),
                         in_transaction,
+                        retry_after: None,
                     };
                 }
             }
@@ -911,10 +935,165 @@ pub fn parse_server_error(
         message,
         raw: body.to_string(),
         in_transaction,
+        retry_after: None,
     }
 }
 
+/// Parses an HTTP `Retry-After` header value per RFC 9110 §10.2.3.
+///
+/// Supports both:
+/// - non-negative integer delta-seconds (e.g. `"5"` -> `5s`, `"0"` -> `0s`)
+/// - IMF-fixdate HTTP-date (e.g. `"Wed, 21 Oct 2026 07:28:00 GMT"` -> `max(0, target - now)`)
+///
+/// Returns `None` for empty, negative, or malformed header values.
+///
+/// # Examples
+///
+/// ```
+/// use std::time::{Duration, UNIX_EPOCH};
+/// use coordinatordb::parse_retry_after;
+///
+/// let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+/// assert_eq!(parse_retry_after("5", now), Some(Duration::from_secs(5)));
+/// assert_eq!(parse_retry_after("0", now), Some(Duration::ZERO));
+/// assert_eq!(parse_retry_after("not-a-date", now), None);
+/// ```
+pub fn parse_retry_after(header: &str, now: SystemTime) -> Option<Duration> {
+    let trimmed = header.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Delta-seconds: strictly non-negative ASCII digits.
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let secs: u64 = trimmed.parse().ok()?;
+        return Some(Duration::from_secs(secs));
+    }
+
+    // 2. IMF-fixdate HTTP-date: "Wed, 21 Oct 2026 07:28:00 GMT"
+    let epoch_secs = parse_imf_fixdate(trimmed)?;
+    if epoch_secs <= 0 {
+        return Some(Duration::ZERO);
+    }
+    let target = UNIX_EPOCH.checked_add(Duration::from_secs(epoch_secs as u64))?;
+    Some(target.duration_since(now).unwrap_or(Duration::ZERO))
+}
+
+fn parse_imf_fixdate(s: &str) -> Option<i64> {
+    // Format: "Mon, 21 Oct 2026 07:28:00 GMT"
+    let (dow, rest) = s.split_once(',')?;
+    if !matches!(
+        dow.trim(),
+        "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun"
+    ) {
+        return None;
+    }
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() != 5 || parts[4] != "GMT" {
+        return None;
+    }
+    if parts[0].len() != 2 || !parts[0].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let day: u32 = parts[0].parse().ok()?;
+    let month: u32 = match parts[1] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    if parts[2].len() != 4 || !parts[2].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: i64 = parts[2].parse().ok()?;
+    if day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+
+    let time_parts: Vec<&str> = parts[3].split(':').collect();
+    if time_parts.len() != 3
+        || time_parts
+            .iter()
+            .any(|p| p.len() != 2 || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let hour: i64 = time_parts[0].parse().ok()?;
+    let minute: i64 = time_parts[1].parse().ok()?;
+    let second: i64 = time_parts[2].parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day);
+    days.checked_mul(86_400)?
+        .checked_add(hour * 3_600)?
+        .checked_add(minute * 60)?
+        .checked_add(second.min(59))
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
 /// Top-level error type returned by all CoordinatorDB client operations.
+///
+/// Use helper predicates such as [`Error::is_authentication`], [`Error::is_permission`],
+/// [`Error::is_transaction_conflict`], [`Error::is_constraint_violation`], [`Error::is_rate_limit`],
+/// [`Error::is_cluster_failover`], [`Error::is_code`], and [`Error::as_server`] to handle server
+/// errors deterministically without matching on raw text.
+///
+/// # Examples
+///
+/// ```
+/// use coordinatordb::{parse_server_error, Error, ErrorCode, ServerErrorKind};
+///
+/// let srv = parse_server_error(
+///     409,
+///     "CoordinatorDB::Exception [code=1110 name=TRANSACTION_CONFLICT]: Write conflict",
+///     Some(true),
+/// );
+/// let err = Error::Server(srv);
+/// assert!(err.is_transaction_conflict());
+/// assert!(err.is_code(ErrorCode::TRANSACTION_CONFLICT));
+/// assert_eq!(err.server_kind(), Some(ServerErrorKind::TransactionConflict));
+/// ```
 #[derive(Debug)]
 pub enum Error {
     /// Structured error returned by the CoordinatorDB server.

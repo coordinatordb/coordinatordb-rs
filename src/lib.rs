@@ -4,13 +4,15 @@
 //!
 //! Built strictly against **CoordinatorDB Client Contract v2.0** (`spec/CLIENT_CONTRACT.md` §9):
 //! - Single canonical entrypoints: [`Client::connect`] (DSN), [`Client::from_options`], and [`Client::with_transport`]
-//! - Immutable scoped clones (`with_database`, `with_read_only`, `with_timeout`, `with_headers`, `with_header`, `with_hook`, `with_raw_strings`) sharing one HTTP connection pool with non-owning `close()`
+//! - Immutable scoped clones ([`Client::with_database`], [`Client::with_read_only`], [`Client::with_timeout`], [`Client::with_headers`], [`Client::with_header`], [`Client::with_setting`], [`Client::with_settings`], [`Client::with_compression`], [`Client::with_query_id`], [`Client::with_hook`], [`Client::with_raw_strings`]) sharing one HTTP connection pool with non-owning [`Client::close`]
+//! - Safe composable dynamic SQL via [`SqlBuilder`] and [`SqlFragment`] (dereferencing directly to `&str` for [`Client::query`], [`Client::exec`], [`Client::export`], [`Session`], and [`Tx`])
 //! - Unified 5-operation [`Executor`] trait implemented identically by [`Client`], [`Session`], and [`Tx`] (`query`/`query_with`, `exec`/`exec_with`, `insert`/`insert_with`, `batch`, `export`/`export_with`)
+//! - Direct typed hydration via [`FromRow`] and (with the default `serde` feature) `Row::deserialize`, `QueryResult::all_as`, and `query_as` / `query_as_with`
 //! - Rich result objects ([`QueryResult`], [`ExecResult`], [`InsertResult`], [`ExportResult`], [`PingResult`]) with [`ResponseMeta`]
 //! - Deterministic typed server error classification ([`ServerErrorKind`]) and all 147 canonical [`ErrorCode`]s verified against `spec/error_codes.json` and `spec/conformance.json`
 //! - HTTP/1.1 keep-alive pooling with zero automatic redirects and explicit TLS 1.2+ (custom PEM CA & mTLS)
 //! - O(1)-memory streaming reads ([`QueryResult`] over `tsv_with_column_names_and_types`), streaming [`Batch`], and raw `insert` / `export` across all 23 [`Format`]s
-//! - Scoped sessions (`client.session`), MVCC transactions (`client.transaction`), and savepoints (`tx.with_savepoint`)
+//! - Scoped sessions ([`Client::session`]), MVCC transactions ([`Client::transaction`]), and savepoints ([`Tx::with_savepoint`])
 //! - Pluggable lifecycle observability [`Hooks`] and low-level [`Transport`] middleware
 //!
 //! # Quick Start
@@ -101,6 +103,7 @@ pub mod options;
 pub mod rows;
 pub mod session;
 pub mod sql;
+pub mod sql_builder;
 pub mod transport;
 pub mod transport_http;
 pub mod tsv;
@@ -110,7 +113,9 @@ pub mod version;
 
 pub use batch::Batch;
 pub use client::Client;
-pub use error::{parse_server_error, Error, ErrorCode, Result, ServerError, ServerErrorKind};
+pub use error::{
+    parse_retry_after, parse_server_error, Error, ErrorCode, Result, ServerError, ServerErrorKind,
+};
 pub use executor::Executor;
 pub use format::{Format, HeaderMode};
 pub use hooks::{
@@ -119,12 +124,15 @@ pub use hooks::{
 };
 pub use options::{
     parse_dsn, Auth, BatchOptions, Endpoint, InsertData, InsertOptions, IsolationLevel, Options,
-    RequestOptions, RetryPolicy, SessionOptions, TlsConfig, TxOptions,
+    RequestOptions, RetryPolicy, SessionOptions, SettingValue, TlsConfig, TxOptions,
+    DEFAULT_FAILOVER_COOLDOWN,
 };
 pub use rows::{
-    ColumnRef, ExecResult, ExportResult, FromValue, InsertResult, IntoColumnRef, QueryResult, Row,
+    ColumnRef, ExecResult, ExportResult, FromRow, FromValue, InsertResult, IntoColumnRef,
+    QueryResult, Row,
 };
 pub use session::Session;
+pub use sql_builder::{SqlBuilder, SqlFragment};
 pub use transport::{
     BoxFuture, InsertRequest, PingResult, ResponseMeta, RetryTransport, SessionParams, Transport,
     TransportInsertResponse, TransportRequest, TransportResponse,

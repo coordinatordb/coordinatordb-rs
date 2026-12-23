@@ -11,9 +11,15 @@ documentation = "https://docs.rs/coordinatordb"
 keywords = ["coordinatordb", "database", "sql", "analytics", "client"]
 categories = ["database", "asynchronous"]
 
+[features]
+default = ["gzip", "serde"]
+gzip = ["dep:flate2"]
+serde = ["dep:serde", "dep:serde_json"]
+
 [dependencies]
 base64 = "0.22"
 bytes = "1"
+flate2 = { version = "1", optional = true }
 futures-core = "0.3"
 getrandom = "0.2"
 http = "1"
@@ -26,6 +32,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-native-certs = "0.8"
 rustls-pemfile = "2"
 rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 tower-service = "0.3"
 url = "2"

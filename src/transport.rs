@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 use crate::options::RetryPolicy;
@@ -54,6 +54,12 @@ pub struct TransportRequest {
     pub timeout: Option<Duration>,
     /// Extra per-request / per-session headers.
     pub headers: BTreeMap<String, String>,
+    /// Validated per-query CoordinatorDB `SETTINGS` emitted as URL query params `&<name>=<val>`.
+    pub settings: BTreeMap<String, String>,
+    /// When `true`, send `Accept-Encoding: gzip` and transparently decompress gzip responses.
+    pub compression: bool,
+    /// Optional query correlation ID sent via `X-CoordinatorDB-Query-Id`.
+    pub query_id: Option<String>,
 }
 
 /// Low-level streaming `INSERT ... FORMAT <fmt>` request passed to [`Transport::insert`].
@@ -70,6 +76,10 @@ pub struct InsertRequest {
     pub timeout: Option<Duration>,
     /// Extra headers.
     pub headers: BTreeMap<String, String>,
+    /// Validated per-query CoordinatorDB `SETTINGS` emitted as URL query params `&<name>=<val>`.
+    pub settings: BTreeMap<String, String>,
+    /// Optional query correlation ID sent via `X-CoordinatorDB-Query-Id`.
+    pub query_id: Option<String>,
     /// Streaming request body chunks.
     pub body: ByteStream,
 }
@@ -81,6 +91,8 @@ impl std::fmt::Debug for InsertRequest {
             .field("query", &self.query)
             .field("session", &self.session)
             .field("timeout", &self.timeout)
+            .field("settings", &self.settings)
+            .field("query_id", &self.query_id)
             .finish()
     }
 }
@@ -97,6 +109,8 @@ pub struct ResponseMeta {
     pub http_status: u16,
     /// Parsed `X-CoordinatorDB-In-Transaction` response header (`Some(true/false)` inside sessions).
     pub in_transaction: Option<bool>,
+    /// Resolved query correlation ID (server-echoed `X-CoordinatorDB-Query-Id` or sent `query_id`).
+    pub query_id: Option<String>,
 }
 
 /// Streaming response returned by [`Transport::execute`].
@@ -109,6 +123,8 @@ pub struct TransportResponse {
     pub endpoint: String,
     /// Parsed `X-CoordinatorDB-In-Transaction` response header (`Some(true/false)` on session responses).
     pub in_transaction: Option<bool>,
+    /// Resolved query correlation ID (server-echoed `X-CoordinatorDB-Query-Id` or sent `query_id`).
+    pub query_id: Option<String>,
     /// Streaming HTTP response body bytes.
     pub body: ByteStream,
 }
@@ -120,6 +136,7 @@ impl std::fmt::Debug for TransportResponse {
             .field("content_type", &self.content_type)
             .field("endpoint", &self.endpoint)
             .field("in_transaction", &self.in_transaction)
+            .field("query_id", &self.query_id)
             .finish()
     }
 }
@@ -133,6 +150,8 @@ pub struct TransportInsertResponse {
     pub endpoint: String,
     /// Parsed `X-CoordinatorDB-In-Transaction` response header when present.
     pub in_transaction: Option<bool>,
+    /// Resolved query correlation ID (server-echoed `X-CoordinatorDB-Query-Id` or sent `query_id`).
+    pub query_id: Option<String>,
 }
 
 /// Pluggable low-level transport interface for CoordinatorDB HTTP communication.
@@ -189,19 +208,45 @@ impl RetryTransport {
         let ms = ((capped as f64) * (0.5 + 0.5 * jitter)).round() as u64;
         Duration::from_millis(ms.max(1))
     }
+
+    fn retry_delay(&self, attempt: u32, err: &Error) -> Duration {
+        if let Some(ra) = err.as_server().and_then(|s| s.retry_after) {
+            if !self.policy.max_delay.is_zero() {
+                return ra.min(self.policy.max_delay);
+            }
+            return ra;
+        }
+        self.backoff_delay(attempt)
+    }
 }
 
 impl Transport for RetryTransport {
     fn ping(&self, timeout: Option<Duration>) -> BoxFuture<'_, Result<PingResult>> {
         Box::pin(async move {
+            let deadline = timeout.filter(|d| !d.is_zero()).map(|d| Instant::now() + d);
             let mut attempt = 0u32;
             loop {
-                match self.inner.ping(timeout).await {
+                let attempt_timeout = match deadline {
+                    Some(dl) => match dl.checked_duration_since(Instant::now()) {
+                        Some(rem) if !rem.is_zero() => Some(rem),
+                        _ => return Err(Error::Timeout("ping deadline exceeded".to_string())),
+                    },
+                    None => timeout,
+                };
+                match self.inner.ping(attempt_timeout).await {
                     Ok(res) => return Ok(res),
                     Err(err) if attempt < self.policy.max_retries && should_retry_safe(&err) => {
-                        let delay = self.backoff_delay(attempt);
+                        let delay = self.retry_delay(attempt, &err);
+                        if let Some(dl) = deadline {
+                            let rem = dl.checked_duration_since(Instant::now());
+                            if rem.map_or(true, |r| delay >= r) {
+                                return Err(err);
+                            }
+                        }
                         attempt += 1;
-                        tokio::time::sleep(delay).await;
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
                     }
                     Err(err) => return Err(err),
                 }
@@ -216,14 +261,35 @@ impl Transport for RetryTransport {
             if !can_retry {
                 return self.inner.execute(req).await;
             }
+            let deadline = req
+                .timeout
+                .filter(|d| !d.is_zero())
+                .map(|d| Instant::now() + d);
             let mut attempt = 0u32;
             loop {
-                match self.inner.execute(req.clone()).await {
+                let mut attempt_req = req.clone();
+                if let Some(dl) = deadline {
+                    match dl.checked_duration_since(Instant::now()) {
+                        Some(rem) if !rem.is_zero() => attempt_req.timeout = Some(rem),
+                        _ => {
+                            return Err(Error::Timeout("request deadline exceeded".to_string()));
+                        }
+                    }
+                }
+                match self.inner.execute(attempt_req).await {
                     Ok(resp) => return Ok(resp),
                     Err(err) if attempt < self.policy.max_retries && should_retry_safe(&err) => {
-                        let delay = self.backoff_delay(attempt);
+                        let delay = self.retry_delay(attempt, &err);
+                        if let Some(dl) = deadline {
+                            let rem = dl.checked_duration_since(Instant::now());
+                            if rem.map_or(true, |r| delay >= r) {
+                                return Err(err);
+                            }
+                        }
                         attempt += 1;
-                        tokio::time::sleep(delay).await;
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
                     }
                     Err(err) => return Err(err),
                 }

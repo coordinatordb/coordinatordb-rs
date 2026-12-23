@@ -1008,3 +1008,107 @@ impl From<Vec<Value>> for Value {
         Self::Array(v)
     }
 }
+
+#[cfg(feature = "serde")]
+mod serde_impls {
+    use super::{CoordinatorDate, CoordinatorDateTime, CoordinatorTime, Decimal, Uuid};
+    use serde::de::{self, Deserialize, Deserializer, Visitor};
+    use serde::ser::{Serialize, Serializer};
+    use std::fmt;
+
+    impl Serialize for Decimal {
+        fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+            serializer.serialize_str(self.as_str())
+        }
+    }
+
+    impl<'de> Deserialize<'de> for Decimal {
+        fn deserialize<D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Self, D::Error> {
+            struct DecimalVisitor;
+            impl Visitor<'_> for DecimalVisitor {
+                type Value = Decimal;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a fixed-point decimal string or number")
+                }
+                fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Decimal, E> {
+                    Decimal::parse(v).map_err(E::custom)
+                }
+                fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Decimal, E> {
+                    Decimal::parse(&v.to_string()).map_err(E::custom)
+                }
+                fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Decimal, E> {
+                    Decimal::parse(&v.to_string()).map_err(E::custom)
+                }
+                fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Decimal, E> {
+                    if !v.is_finite() {
+                        return Err(E::custom("non-finite float cannot be parsed as Decimal"));
+                    }
+                    Decimal::parse(&v.to_string()).map_err(E::custom)
+                }
+            }
+            deserializer.deserialize_any(DecimalVisitor)
+        }
+    }
+
+    impl Serialize for CoordinatorDate {
+        fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+            serializer.serialize_str(&self.to_string())
+        }
+    }
+
+    impl<'de> Deserialize<'de> for CoordinatorDate {
+        fn deserialize<D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Self, D::Error> {
+            let s = String::deserialize(deserializer)?;
+            CoordinatorDate::parse(&s).map_err(de::Error::custom)
+        }
+    }
+
+    impl Serialize for CoordinatorTime {
+        fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+            serializer.serialize_str(self.as_str())
+        }
+    }
+
+    impl<'de> Deserialize<'de> for CoordinatorTime {
+        fn deserialize<D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Self, D::Error> {
+            let s = String::deserialize(deserializer)?;
+            CoordinatorTime::parse(&s).map_err(de::Error::custom)
+        }
+    }
+
+    impl Serialize for CoordinatorDateTime {
+        fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+            serializer.serialize_str(self.as_str())
+        }
+    }
+
+    impl<'de> Deserialize<'de> for CoordinatorDateTime {
+        fn deserialize<D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Self, D::Error> {
+            let s = String::deserialize(deserializer)?;
+            CoordinatorDateTime::parse(&s).map_err(de::Error::custom)
+        }
+    }
+
+    impl Serialize for Uuid {
+        fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+            serializer.serialize_str(&self.to_string())
+        }
+    }
+
+    impl<'de> Deserialize<'de> for Uuid {
+        fn deserialize<D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Self, D::Error> {
+            let s = String::deserialize(deserializer)?;
+            Uuid::parse(&s).map_err(de::Error::custom)
+        }
+    }
+}

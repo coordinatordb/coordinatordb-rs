@@ -123,6 +123,27 @@ impl InsertResult {
 
 /// Streaming raw byte result returned by [`crate::Client::export`],
 /// [`crate::Client::export_with`], and [`crate::Executor::export`] (`CLIENT_CONTRACT.md` §9.3).
+///
+/// Consume the stream lazily via [`ExportResult::next_chunk`] or [`ExportResult::into_stream`],
+/// write directly to disk/sink via [`ExportResult::save_to`] / [`ExportResult::write_to`], or
+/// buffer into memory via [`ExportResult::bytes`].
+///
+/// # Examples
+///
+/// ```no_run
+/// use coordinatordb::{Client, Format};
+///
+/// # async fn example(db: &Client) -> coordinatordb::Result<()> {
+/// let written = db
+///     .with_read_only(true)
+///     .export("SELECT * FROM events ORDER BY id", Format::Parquet)
+///     .await?
+///     .save_to("events.parquet")
+///     .await?;
+/// println!("wrote {written} bytes");
+/// # Ok(())
+/// # }
+/// ```
 pub struct ExportResult {
     stream: Option<ByteStream>,
     content_type: String,
@@ -418,6 +439,135 @@ impl Row {
         let idx = self.column_index(name)?;
         self.get(idx)
     }
+
+    /// Deserializes this row into any `serde::de::DeserializeOwned` struct or type
+    /// (available when the `serde` Cargo feature is enabled, which is on by default).
+    #[cfg(feature = "serde")]
+    pub fn deserialize<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
+        let mut map = serde_json::Map::with_capacity(self.columns.len());
+        for (col, val) in self.columns.iter().zip(self.values.iter()) {
+            map.insert(col.name.clone(), value_to_json(val)?);
+        }
+        serde_json::from_value(serde_json::Value::Object(map))
+            .map_err(|e| Error::Decode(format!("failed deserializing row: {e}")))
+    }
+}
+
+/// Zero-dependency trait for hydrating a strongly-typed Rust value from a [`Row`].
+///
+/// Always available regardless of Cargo features (including `--no-default-features`). Use with
+/// [`QueryResult::all_from_row`], [`QueryResult::one_from_row`], and
+/// [`QueryResult::first_from_row`].
+///
+/// # Examples
+///
+/// ```no_run
+/// use coordinatordb::{Client, FromRow, Result, Row};
+///
+/// struct User {
+///     id: u64,
+///     name: String,
+/// }
+///
+/// impl FromRow for User {
+///     fn from_row(row: &Row) -> Result<Self> {
+///         Ok(Self {
+///             id: row.get_by_name("id")?,
+///             name: row.get_by_name("name")?,
+///         })
+///     }
+/// }
+///
+/// # async fn example(db: &Client) -> Result<()> {
+/// let users: Vec<User> = db
+///     .query("SELECT id, name FROM users")
+///     .await?
+///     .all_from_row()
+///     .await?;
+/// println!("loaded {} users", users.len());
+/// # Ok(())
+/// # }
+/// ```
+pub trait FromRow: Sized {
+    /// Converts a [`Row`] into `Self`.
+    fn from_row(row: &Row) -> Result<Self>;
+}
+
+impl FromRow for Row {
+    fn from_row(row: &Row) -> Result<Self> {
+        Ok(row.clone())
+    }
+}
+
+#[cfg(feature = "serde")]
+fn value_to_json(val: &Value) -> Result<serde_json::Value> {
+    use serde_json::{Map, Number, Value as JsonValue};
+
+    Ok(match val {
+        Value::Null => JsonValue::Null,
+        Value::Bool(b) => JsonValue::Bool(*b),
+        Value::Int(i) => JsonValue::Number(Number::from(*i)),
+        Value::Uint(u) => JsonValue::Number(Number::from(*u)),
+        Value::Int128(i) => JsonValue::String(i.to_string()),
+        Value::Uint128(u) => JsonValue::String(u.to_string()),
+        Value::BigInt(s) => JsonValue::String(s.clone()),
+        Value::Float32(f) => Number::from_f64(f64::from(*f))
+            .map(JsonValue::Number)
+            .unwrap_or(JsonValue::Null),
+        Value::Float64(f) => Number::from_f64(*f)
+            .map(JsonValue::Number)
+            .unwrap_or(JsonValue::Null),
+        Value::Decimal(d) => JsonValue::String(d.as_str().to_string()),
+        Value::String(s) => JsonValue::String(s.clone()),
+        Value::Bytes(b) => JsonValue::Array(
+            b.iter()
+                .map(|&byte| JsonValue::Number(Number::from(byte)))
+                .collect(),
+        ),
+        Value::Date(d) => JsonValue::String(d.to_string()),
+        Value::Time(t) => JsonValue::String(t.as_str().to_string()),
+        Value::DateTime(dt) => JsonValue::String(dt.as_str().to_string()),
+        Value::Uuid(u) => JsonValue::String(u.to_string()),
+        Value::Array(items) | Value::Tuple(items) => {
+            let mut arr = Vec::with_capacity(items.len());
+            for item in items {
+                arr.push(value_to_json(item)?);
+            }
+            JsonValue::Array(arr)
+        }
+        Value::Map(pairs) => {
+            let mut map = Map::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                let key = map_key_to_string(k);
+                map.insert(key, value_to_json(v)?);
+            }
+            JsonValue::Object(map)
+        }
+        Value::Json(raw) => serde_json::from_str::<JsonValue>(raw)
+            .unwrap_or_else(|_| JsonValue::String(raw.clone())),
+    })
+}
+
+#[cfg(feature = "serde")]
+fn map_key_to_string(key: &Value) -> String {
+    match key {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Int(i) => i.to_string(),
+        Value::Uint(u) => u.to_string(),
+        Value::Int128(i) => i.to_string(),
+        Value::Uint128(u) => u.to_string(),
+        Value::BigInt(s) | Value::String(s) | Value::Json(s) => s.clone(),
+        Value::Float32(f) => f.to_string(),
+        Value::Float64(f) => f.to_string(),
+        Value::Decimal(d) => d.as_str().to_string(),
+        Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+        Value::Date(d) => d.to_string(),
+        Value::Time(t) => t.as_str().to_string(),
+        Value::DateTime(dt) => dt.as_str().to_string(),
+        Value::Uuid(u) => u.to_string(),
+        other => format!("{other:?}"),
+    }
 }
 
 fn resolve_column_index(
@@ -695,6 +845,26 @@ impl FromValue for Uuid {
 
 /// Streaming O(1)-memory tabular result cursor over `tsv_with_column_names_and_types`
 /// (`CLIENT_CONTRACT.md` §9.4).
+///
+/// Stream rows incrementally with [`QueryResult::next_row`], or collect them with
+/// [`QueryResult::all`], [`QueryResult::one`], [`QueryResult::first`], [`QueryResult::scalar`],
+/// [`QueryResult::column`], or [`QueryResult::all_from_row`].
+///
+/// # Examples
+///
+/// ```no_run
+/// use coordinatordb::Client;
+///
+/// # async fn example(db: &Client) -> coordinatordb::Result<()> {
+/// let mut rows = db.query("SELECT id, name FROM users ORDER BY id").await?;
+/// while let Some(row) = rows.next_row().await? {
+///     let id: u64 = row.get_by_name("id")?;
+///     let name: String = row.get_by_name("name")?;
+///     println!("{id}: {name}");
+/// }
+/// # Ok(())
+/// # }
+/// ```
 pub struct QueryResult {
     reader: TsvLineReader,
     columns: Arc<[ColumnType]>,
@@ -896,6 +1066,71 @@ impl QueryResult {
         let first = self.next_row().await?;
         self.close().await;
         Ok(first)
+    }
+
+    /// Collects all remaining rows mapped via [`FromRow`] and closes the cursor.
+    pub async fn all_from_row<T: FromRow>(mut self) -> Result<Vec<T>> {
+        let mut out = Vec::new();
+        while let Some(row) = self.next_row().await? {
+            match T::from_row(&row) {
+                Ok(item) => out.push(item),
+                Err(err) => {
+                    self.close().await;
+                    return Err(err);
+                }
+            }
+        }
+        self.close().await;
+        Ok(out)
+    }
+
+    /// Expects **exactly 1** remaining row and maps it via [`FromRow`]; returns [`Error::NoRows`]
+    /// if 0 rows or [`Error::TooManyRows`] if >1 row, always closing the cursor cleanly.
+    pub async fn one_from_row<T: FromRow>(self) -> Result<T> {
+        let row = self.one().await?;
+        T::from_row(&row)
+    }
+
+    /// Returns the first remaining row mapped via [`FromRow`], or `Ok(None)` when 0 rows remain.
+    pub async fn first_from_row<T: FromRow>(self) -> Result<Option<T>> {
+        match self.first().await? {
+            Some(row) => Ok(Some(T::from_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Collects all remaining rows deserialized via `serde` into `Vec<T>` and closes the cursor.
+    #[cfg(feature = "serde")]
+    pub async fn all_as<T: serde::de::DeserializeOwned>(mut self) -> Result<Vec<T>> {
+        let mut out = Vec::new();
+        while let Some(row) = self.next_row().await? {
+            match row.deserialize::<T>() {
+                Ok(item) => out.push(item),
+                Err(err) => {
+                    self.close().await;
+                    return Err(err);
+                }
+            }
+        }
+        self.close().await;
+        Ok(out)
+    }
+
+    /// Expects **exactly 1** remaining row and deserializes it via `serde` into `T`; returns
+    /// [`Error::NoRows`] if 0 rows or [`Error::TooManyRows`] if >1 row.
+    #[cfg(feature = "serde")]
+    pub async fn one_as<T: serde::de::DeserializeOwned>(self) -> Result<T> {
+        let row = self.one().await?;
+        row.deserialize::<T>()
+    }
+
+    /// Returns the first remaining row deserialized via `serde` into `T`, or `Ok(None)` when 0 rows remain.
+    #[cfg(feature = "serde")]
+    pub async fn first_as<T: serde::de::DeserializeOwned>(self) -> Result<Option<T>> {
+        match self.first().await? {
+            Some(row) => Ok(Some(row.deserialize::<T>()?)),
+            None => Ok(None),
+        }
     }
 
     /// Extracts column 0 of the single/first row via [`FromValue`], failing with [`Error::NoRows`]

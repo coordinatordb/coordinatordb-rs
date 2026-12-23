@@ -20,13 +20,17 @@ The official async Rust client (`coordinatordb`) for CoordinatorDB implementing 
 
 ## Features
 
-- **Immutable Scoped Client (`with_*`)**: connect in one line via `Client::connect(dsn)` (or `Client::from_options` / `Client::with_transport`) and derive lightweight scoped clones (`with_database`, `with_read_only`, `with_timeout`, `with_headers`, `with_header`, `with_hook`, `with_raw_strings`) sharing a single HTTP/1.1 connection pool with non-owning `close()`.
+- **Immutable Scoped Client (`with_*`)**: connect in one line via `Client::connect(dsn)` (or `Client::from_options` / `Client::with_transport`) and derive lightweight scoped clones (`with_database`, `with_read_only`, `with_timeout`, `with_headers`, `with_header`, `with_setting`, `with_settings`, `with_compression`, `with_query_id`, `with_hook`, `with_raw_strings`) sharing a single HTTP/1.1 connection pool with non-owning `close()`.
+- **Engine-Native Query Features**: per-query CoordinatorDB `SETTINGS` (`&<name>=<val>`, including `async_insert` / `wait_for_async_insert`, validated against reserved query parameters and omitted on `session_close=1`), opt-in O(1) streaming gzip response decompression (`with_compression(true)`, optional `gzip` feature), and `X-CoordinatorDB-Query-Id` correlation IDs surfaced on `ResponseMeta` and lifecycle `Hooks`.
+- **Direct Typed Hydration (`FromRow` & `serde`)**: zero-dependency `FromRow` trait (`all_from_row`, `one_from_row`, `first_from_row`) plus optional `serde` feature (enabled by default) providing `Row::deserialize<T>()`, `QueryResult::all_as<T>()` / `one_as<T>()` / `first_as<T>()`, and direct `query_as<T>` / `query_as_with<T>` on `Client`, `Session`, and `Tx`.
+- **Safe Composable SQL Builder (`SqlBuilder` & `SqlFragment`)**: construct dynamic identifiers (`ident`, `qualified_ident`), SQL literals (`value`, `list`), precedence-preserving boolean trees (`and`, `or`), and optional `where_clause` fragments safely, and pass `&frag` directly to `query`, `query_as`, `exec`, and `export`.
 - **Unified 5-Operation `Executor` Trait**: `Client`, `Session`, and `Tx` implement the exact same 5 operations directly — `query`, `exec`, `insert`, `batch`, and `export` (plus `*_with` overrides) — so repository code accepts `&impl Executor` or `&dyn Executor` transparently.
 - **O(1)-Memory Streaming**: lazy `QueryResult` (`next_row`, `all`, `one`, `first`, `scalar<T>`, `column<T>`), chunked streaming `Batch` (`Format::SqlValues` default + `Format::Tsv`), row/byte/file `insert`, and streaming `export` (`into_stream`, `bytes`, `save_to`, `write_to`) across all 23 `Format` variants.
 - **Stateful HTTP Sessions & MVCC Transactions**: scoped `db.session(...)` and `db.transaction(...)`, manual `db.open_session(...)` and `db.begin_transaction(...)`, scoped `tx.with_savepoint(...)` (plus `savepoint` / `rollback_to` / `release_savepoint`), `REPEATABLE READ` Snapshot Isolation, automatic conflict retries on `TRANSACTION_CONFLICT`, typed session helpers (`use_database`, `set`, `prepare`, `execute_prepared`, `deallocate`), and active stream guards (`Error::SessionBusy`).
+- **Resilient Failover & `Retry-After`**: RFC 9110 `Retry-After` parsing (delta-seconds + IMF-fixdate HTTP-date) exposed on `ServerError::retry_after` and honored by `RetryTransport` (bounded by `max_delay` and caller timeout), plus health-aware multi-endpoint cooldown circuit breaker (`Options::failover_cooldown`, default `5s`) with half-open soonest-expiring recovery.
 - **Typed Error Classification**: deterministic `ServerErrorKind` (`Authentication`, `Permission`, `TransactionConflict`, `ConstraintViolation`, `RateLimit`, `ClusterFailover`, `Sql`, `Coordinator`), ergonomic helpers (`is_authentication`, `is_permission`, `is_transaction_conflict`, `is_constraint_violation`, `is_rate_limit`, `is_cluster_failover`, `is_sql`), `Error::Connection { dial_failed, timed_out, .. }`, and all 147 canonical `ErrorCode` constants.
-- **Observability & Extensibility**: lifecycle `Hooks` (`on_before_request`, `on_after_response`, `on_error`) with automatic `Authorization` redaction and panic isolation, plus pluggable `Transport` middleware via `Client::with_transport`.
-- **Exact Type Handling & Cluster Failover**: fixed-point `Decimal`, `i128`/`u128`/`Value::BigInt` (`Int128`–`UInt256`), `u64`, `Uuid`, `CoordinatorDate`, signed `CoordinatorTime`, `CoordinatorDateTime`, composites (`Array`, `Map`, `Tuple`, `Nested`, `QBit`), `JSON`, `NaN`/`±Inf`, lossless binary `Vec<u8>` via `with_raw_strings(true)`, and multi-endpoint cluster failover with pre-connect vs post-connect write safety.
+- **Observability & Extensibility**: lifecycle `Hooks` (`on_before_request`, `on_after_response`, `on_error`) with automatic `Authorization` redaction, `query_id` correlation, and panic isolation, plus pluggable `Transport` middleware via `Client::with_transport`.
+- **Exact Type Handling**: fixed-point `Decimal`, `i128`/`u128`/`Value::BigInt` (`Int128`–`UInt256`), `u64`, `Uuid`, `CoordinatorDate`, signed `CoordinatorTime`, `CoordinatorDateTime`, composites (`Array`, `Map`, `Tuple`, `Nested`, `QBit`), `JSON`, `NaN`/`±Inf`, and lossless binary `Vec<u8>` via `with_raw_strings(true)`.
 
 ---
 
@@ -43,6 +47,15 @@ Or add to `Cargo.toml`:
 coordinatordb = { git = "https://github.com/coordinatordb/coordinatordb-rs" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
+
+### Cargo Features
+
+| Feature | Default | Description |
+| --- | --- | --- |
+| `gzip` | Yes | O(1) streaming HTTP response decompression (`flate2`) when `with_compression(true)` / `Options::compression` is enabled. |
+| `serde` | Yes | `Row::deserialize<T>()`, `QueryResult::all_as/one_as/first_as<T>()`, `Client`/`Session`/`Tx` `query_as<T>` & `query_as_with<T>`, plus `Serialize`/`Deserialize` for `Decimal`, `Uuid`, `CoordinatorDate`, `CoordinatorTime`, `CoordinatorDateTime`. |
+
+Build with zero optional features (`default-features = false`) and still get full `FromRow` hydration and all core client functionality.
 
 ---
 
@@ -205,6 +218,98 @@ async fn find_user_name(db: &dyn Executor, id: u64) -> Result<Option<String>> {
 
 Pass `&client`, `&session`, or `&tx` interchangeably with zero wrappers.
 
+### Engine-Native Query Settings, Compression & Correlation IDs
+
+```rust
+use coordinatordb::{Client, InsertOptions, RequestOptions, Value};
+
+let tuned = db
+    .with_setting("max_workers", 4)
+    .with_compression(true)
+    .with_query_id("req-trace-42");
+
+// Async inserts with server confirmation
+tuned
+    .insert_with(
+        "events",
+        vec![vec![Value::Uint(1), Value::from("buy")]],
+        InsertOptions::default()
+            .with_columns(["id", "kind"])
+            .with_setting("async_insert", true)
+            .with_setting("wait_for_async_insert", true),
+    )
+    .await?;
+
+// Per-request settings & correlation ID override client-scoped defaults
+let res = tuned
+    .query_with(
+        "SELECT count() FROM events",
+        RequestOptions::default()
+            .with_setting("max_workers", 8)
+            .with_query_id("override-id"),
+    )
+    .await?;
+assert_eq!(res.meta().query_id.as_deref(), Some("override-id"));
+```
+
+### Direct Typed Auto-Mapping (`query_as` & `FromRow`)
+
+With the default `serde` feature enabled, deserialize rows directly into Rust structs on `Client`, `Session`, or `Tx`:
+
+```rust
+use coordinatordb::{Decimal, Result};
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+struct EventStats {
+    kind: String,
+    n: u64,
+    total: Decimal,
+}
+
+let stats: Vec<EventStats> = db
+    .with_read_only(true)
+    .query_as("SELECT kind, count() AS n, sum(amount) AS total FROM events GROUP BY kind")
+    .await?;
+```
+
+Or implement the zero-dependency `FromRow` trait (available even with `--no-default-features`) and collect via `all_from_row()`, `one_from_row()`, or `first_from_row()`.
+
+### Safe Composable SQL Builder (`SqlBuilder` & `SqlFragment`)
+
+Build queries with dynamic table/column identifiers, optional `WHERE` predicates, boolean `AND`/`OR` precedence groups, and `IN (...)` value lists without risking SQL injection. `SqlFragment` implements `Deref<Target = str>`, so `&frag` passes directly into `query`, `query_as`, `exec`, and `export`:
+
+```rust
+use coordinatordb::{SqlBuilder, SqlFragment};
+
+let kind_in = SqlBuilder::new()
+    .push_ident("kind")
+    .push(" IN (")
+    .push_list(["buy", "refund"])
+    .push(")")
+    .build()?;
+
+let min_id = SqlBuilder::new()
+    .push_ident("id")
+    .push(" >= ")
+    .push_value(100u64)
+    .build()?;
+
+let query = SqlBuilder::new()
+    .push("SELECT ")
+    .push_ident("id")
+    .push(", ")
+    .push_ident("amount")
+    .push(" FROM ")
+    .push_qualified_ident(["app", "events"])
+    .push_where([kind_in, SqlFragment::empty(), min_id])
+    .push(" ORDER BY ")
+    .push_ident("id")
+    .build()?;
+
+let rows = db.query(&query).await?.all().await?;
+```
+
 ### Lossless Binary Strings (`with_raw_strings`)
 
 Use `with_raw_strings(true)` to decode `String` and `FixedString(N)` columns (including inside `Array`/`Map`/`Tuple`) as lossless raw `Vec<u8>` bytes without passing `RequestOptions`:
@@ -241,12 +346,12 @@ db.export("SELECT * FROM events ORDER BY id", Format::Parquet)
 | Type | Methods |
 | --- | --- |
 | `Client` | `connect(dsn)`, `from_options(opts)`, `with_transport(opts, transport)`, `ping()`, `version()`, `close()`, `is_closed()`, `config()`, `transport()` |
-| `Client` scoped clones | `with_database(db)`, `with_read_only(bool)`, `with_timeout(dur)`, `with_headers(iter)`, `with_header(k, v)`, `with_hook(hooks)`, `with_raw_strings(bool)` |
-| `Executor` (`Client`, `Session`, `Tx`) | `query` / `query_with`, `exec` / `exec_with`, `insert` / `insert_with`, `batch`, `export` / `export_with` |
+| `Client` scoped clones | `with_database(db)`, `with_read_only(bool)`, `with_timeout(dur)`, `with_headers(iter)`, `with_header(k, v)`, `with_setting(k, v)`, `with_settings(iter)`, `with_compression(bool)`, `with_query_id(id)`, `with_hook(hooks)`, `with_raw_strings(bool)` |
+| `Executor` (`Client`, `Session`, `Tx`) | `query` / `query_with`, `exec` / `exec_with`, `insert` / `insert_with`, `batch`, `export` / `export_with` (+ direct `query_as<T>` / `query_as_with<T>` with `serde`) |
 | `Client` sessions & transactions | `session(opts, fn)`, `open_session(opts)`, `transaction(opts, fn)`, `begin_transaction(opts)` |
-| `Session` | `Executor` + `transaction(opts, fn)`, `begin_transaction(opts)`, `use_database(db)`, `set(k, v)`, `prepare(name, sql)`, `execute_prepared(name, args)`, `deallocate(name)`, `id()`, `in_transaction()`, `is_closed()`, `close()` |
-| `Tx` | `Executor` + `savepoint(name)`, `with_savepoint(name, fn)`, `rollback_to(name)`, `release_savepoint(name)`, `commit()`, `rollback()`, `session_id()`, `in_transaction()` |
-| `QueryResult` | `next_row()`, `all()`, `one()`, `first()`, `scalar<T>()`, `column<T>(col)`, `columns()`, `column_types()`, `meta()`, `close()` |
+| `Session` | `Executor` + `query_as<T>`, `transaction(opts, fn)`, `begin_transaction(opts)`, `use_database(db)`, `set(k, v)`, `prepare(name, sql)`, `execute_prepared(name, args)`, `deallocate(name)`, `id()`, `in_transaction()`, `is_closed()`, `close()` |
+| `Tx` | `Executor` + `query_as<T>`, `savepoint(name)`, `with_savepoint(name, fn)`, `rollback_to(name)`, `release_savepoint(name)`, `commit()`, `rollback()`, `session_id()`, `in_transaction()` |
+| `QueryResult` | `next_row()`, `all()`, `one()`, `first()`, `scalar<T>()`, `column<T>(col)`, `all_from_row<T>()`, `one_from_row<T>()`, `first_from_row<T>()`, `all_as<T>()`, `one_as<T>()`, `first_as<T>()`, `columns()`, `column_types()`, `meta()`, `close()` |
 
 ---
 
@@ -325,7 +430,11 @@ coordinatordb+https://...
 | `path_prefix` | `path_prefix` | *(empty)* | Reverse-proxy URL prefix (for example `/coordinatordb`). |
 | `client_name` | `client_name` | `coordinatordb-rs/<version>` | `User-Agent` recorded in `system.client_connections`. |
 | `headers` | `header.<name>` | *(none)* | Extra static HTTP headers sent on every request. |
-| `retry` | — | *(disabled)* | Optional `RetryPolicy` for safe read-only `GET` queries and `ping()`. |
+| `settings` | — | *(empty)* | Client-scoped per-query CoordinatorDB `SETTINGS` (`&<name>=<val>`). |
+| `compression` | — | `false` | Opt-in `Accept-Encoding: gzip` + O(1) streaming response decompression (`gzip` feature). |
+| `query_id` | — | `None` | Default `X-CoordinatorDB-Query-Id` correlation header. |
+| `failover_cooldown` | — | `5s` | Multi-endpoint health-aware cooldown duration (`Duration::ZERO` disables cooldown). |
+| `retry` | — | *(disabled)* | Optional `RetryPolicy` for safe read-only `GET` queries and `ping()` (honors `Retry-After`). |
 | `hooks` | — | *(empty)* | Lifecycle observability `Hooks` (`on_before_request`, `on_after_response`, `on_error`). |
 | `Client::with_transport` | — | HTTP/1.1 + Rustls | Custom or wrapped `Transport` (wrap `HttpTransport::new(&opts)`). |
 
@@ -334,16 +443,18 @@ coordinatordb+https://...
 ## Development and Testing
 
 ```bash
-# Verify formatting and clippy lints
+# Verify formatting and clippy lints (both all-features and no-default-features)
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --all-targets --no-default-features -- -D warnings
 
 # Run unit, contract conformance, and doc tests
-cargo test --test conformance --test unit
+cargo test --no-default-features --test unit --test conformance
+cargo test --all-features --test unit --test conformance
 cargo test --doc
 
 # Run live integration tests against a specific coordinator-db binary
-COORDINATORDB_BINARY=/path/to/coordinator-db cargo test --all-targets
+COORDINATORDB_BINARY=/path/to/coordinator-db cargo test --all-targets --all-features
 ```
 
 ---

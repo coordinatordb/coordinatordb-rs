@@ -9,12 +9,16 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
 use bytes::Bytes;
 use futures_core::Stream;
-use http::header::{HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
+#[cfg(feature = "gzip")]
+use http::header::ACCEPT_ENCODING;
+use http::header::{
+    HeaderName, HeaderValue, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, RETRY_AFTER, USER_AGENT,
+};
 use http::{Method, Request, StatusCode};
 use http_body::{Body, Frame};
 use http_body_util::{BodyExt, Full, StreamBody};
@@ -27,8 +31,11 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 
-use crate::error::{parse_server_error, Error, Result};
-use crate::options::{merge_headers_case_insensitive, Endpoint, Options, TlsConfig};
+use crate::error::{parse_retry_after, parse_server_error, Error, Result};
+use crate::options::{
+    merge_headers_case_insensitive, validate_query_id, validate_settings, Endpoint, Options,
+    TlsConfig,
+};
 use crate::transport::{
     BoxFuture, InsertRequest, PingResult, SessionParams, Transport, TransportInsertResponse,
     TransportRequest, TransportResponse,
@@ -38,8 +45,106 @@ use crate::tsv::ByteStream;
 const MAX_SESSION_PINS: usize = 4096;
 const DEFAULT_PIN_TTL: Duration = Duration::from_secs(600);
 const MAX_ERROR_BODY_BYTES: usize = 1024 * 1024; // 1 MiB cap for error bodies
+const QUERY_ID_HEADER: &str = "X-CoordinatorDB-Query-Id";
 
 type BoxBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
+
+#[derive(Debug, Default, Clone)]
+struct EndpointHealth {
+    unhealthy_until: Option<Instant>,
+    consecutive_failures: u32,
+}
+
+/// Health-aware per-endpoint cooldown circuit breaker (`CLIENT_CONTRACT.md` §2.0).
+///
+/// Tracks per-endpoint `unhealthy_until` timestamps and consecutive failure counters:
+/// - Skips cooled-down endpoints while healthy endpoints exist (avoiding wasted dials).
+/// - Half-open probe fallback: when ALL endpoints are in cooldown, probes starting from the
+///   endpoint whose cooldown expires soonest.
+/// - Any successful response on an endpoint immediately clears its cooldown & failure counter.
+#[derive(Debug)]
+struct EndpointHealthTracker {
+    states: Mutex<Vec<EndpointHealth>>,
+    cooldown: Duration,
+    count: usize,
+}
+
+impl EndpointHealthTracker {
+    fn new(count: usize, cooldown: Duration) -> Self {
+        Self {
+            states: Mutex::new(vec![EndpointHealth::default(); count]),
+            cooldown,
+            count,
+        }
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.count > 1 && !self.cooldown.is_zero()
+    }
+
+    fn record_success(&self, idx: usize) {
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = states.get_mut(idx) {
+            st.unhealthy_until = None;
+            st.consecutive_failures = 0;
+        }
+    }
+
+    fn record_failure(&self, idx: usize, retry_after: Option<Duration>) {
+        if !self.is_enabled() {
+            return;
+        }
+        let dur = self.cooldown.max(retry_after.unwrap_or(Duration::ZERO));
+        if dur.is_zero() {
+            return;
+        }
+        let until = Instant::now() + dur;
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = states.get_mut(idx) {
+            st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+            st.unhealthy_until = Some(match st.unhealthy_until {
+                Some(prev) if prev > until => prev,
+                _ => until,
+            });
+        }
+    }
+
+    fn candidate_order(&self, start: usize) -> Vec<usize> {
+        if self.count == 0 {
+            return Vec::new();
+        }
+        if !self.is_enabled() {
+            return (0..self.count)
+                .map(|offset| (start + offset) % self.count)
+                .collect();
+        }
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let mut healthy = Vec::with_capacity(self.count);
+        let mut cooled = Vec::with_capacity(self.count);
+        for offset in 0..self.count {
+            let idx = (start + offset) % self.count;
+            match states.get(idx).and_then(|s| s.unhealthy_until) {
+                Some(until) if until > now => cooled.push((idx, until, offset)),
+                _ => healthy.push(idx),
+            }
+        }
+        if !healthy.is_empty() {
+            return healthy;
+        }
+        // Half-open probe fallback: all endpoints are in cooldown; probe soonest-expiring first.
+        cooled.sort_by_key(|&(_, until, offset)| (until, offset));
+        cooled.into_iter().map(|(idx, _, _)| idx).collect()
+    }
+
+    fn clear(&self) {
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        for st in states.iter_mut() {
+            st.unhealthy_until = None;
+            st.consecutive_failures = 0;
+        }
+    }
+}
 
 /// TTL-bounded sticky session-to-endpoint pin store (prevents unbounded memory growth).
 #[derive(Debug)]
@@ -154,6 +259,7 @@ pub struct HttpTransport {
     client: HyperClient<TimeoutConnector<HttpsConnector<HttpConnector>>, BoxBody>,
     endpoints: Vec<Endpoint>,
     active_endpoint: AtomicUsize,
+    health: EndpointHealthTracker,
     pins: SessionPinStore,
     user_agent: String,
     basic_auth: Option<String>,
@@ -170,6 +276,7 @@ impl std::fmt::Debug for HttpTransport {
                 "active_endpoint",
                 &self.active_endpoint.load(Ordering::Relaxed),
             )
+            .field("health", &self.health)
             .field("user_agent", &self.user_agent)
             .field("has_auth", &self.basic_auth.is_some())
             .finish()
@@ -216,10 +323,12 @@ impl HttpTransport {
             None
         };
 
+        let endpoint_count = endpoints.len();
         Ok(Self {
             client,
             endpoints,
             active_endpoint: AtomicUsize::new(0),
+            health: EndpointHealthTracker::new(endpoint_count, opts.failover_cooldown),
             pins: SessionPinStore::new(opts.session_timeout_secs),
             user_agent: opts.effective_user_agent().to_string(),
             basic_auth,
@@ -236,6 +345,9 @@ impl HttpTransport {
 
     fn endpoint_order(&self, session: Option<&SessionParams>) -> Vec<usize> {
         let count = self.endpoints.len();
+        if count == 0 {
+            return Vec::new();
+        }
         if let Some(sess) = session {
             if let Some(pinned) = self.pins.get_and_touch(&sess.session_id) {
                 if pinned < count {
@@ -248,9 +360,10 @@ impl HttpTransport {
             }
         }
         let start = self.active_endpoint.load(Ordering::Relaxed) % count;
-        (0..count).map(|offset| (start + offset) % count).collect()
+        self.health.candidate_order(start)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_request(
         &self,
         method: Method,
@@ -258,11 +371,13 @@ impl HttpTransport {
         extra_headers: &BTreeMap<String, String>,
         content_type: Option<&str>,
         include_auth: bool,
+        accept_gzip: bool,
+        query_id: Option<&str>,
         body: BoxBody,
     ) -> Result<Request<BoxBody>> {
         let mut builder = Request::builder().method(method).uri(uri);
 
-        // Merge headers case-insensitively: defaults < static < per-request/session.
+        // Merge headers case-insensitively: defaults < static < per-request/session < explicit query_id.
         let mut base = BTreeMap::new();
         base.insert(USER_AGENT.as_str().to_string(), self.user_agent.clone());
         if let Some(ct) = content_type {
@@ -273,8 +388,25 @@ impl HttpTransport {
                 base.insert(AUTHORIZATION.as_str().to_string(), auth.clone());
             }
         }
+        #[cfg(feature = "gzip")]
+        if accept_gzip {
+            base.insert(ACCEPT_ENCODING.as_str().to_string(), "gzip".to_string());
+        }
+        #[cfg(not(feature = "gzip"))]
+        let _ = accept_gzip;
 
-        let merged = merge_headers_case_insensitive([&base, &self.static_headers, extra_headers]);
+        let mut override_headers = BTreeMap::new();
+        if let Some(qid) = query_id {
+            validate_query_id(qid)?;
+            override_headers.insert(QUERY_ID_HEADER.to_string(), qid.to_string());
+        }
+
+        let merged = merge_headers_case_insensitive([
+            &base,
+            &self.static_headers,
+            extra_headers,
+            &override_headers,
+        ]);
         for (k, v) in merged {
             // Never attach Authorization on unauthenticated /ping unless explicitly requested.
             if !include_auth && k.eq_ignore_ascii_case(AUTHORIZATION.as_str()) {
@@ -328,14 +460,18 @@ impl HttpTransport {
             &BTreeMap::new(),
             None,
             use_auth_liveness,
+            false,
+            None,
             empty_body(),
         )?;
         let deadline = make_deadline(timeout.or(Some(self.ping_timeout)));
         let resp = self.send_with_deadline(req, deadline).await?;
         let status = resp.status();
         check_not_redirect(status)?;
+        let gzip_encoded = is_gzip_encoded(resp.headers());
         if status.is_success() {
             let body = read_limited_body_with_deadline(resp.into_body(), 4096, deadline).await?;
+            let body = maybe_decompress_bytes(gzip_encoded, body, 4096)?;
             let trimmed = String::from_utf8_lossy(&body).trim().to_string();
             let message = if trimmed.is_empty() {
                 "Ok.".to_string()
@@ -350,15 +486,15 @@ impl HttpTransport {
             });
         }
         let in_tx = parse_in_transaction_header(resp.headers());
+        let retry_after = parse_retry_after_header(resp.headers());
         let body =
             read_limited_body_with_deadline(resp.into_body(), MAX_ERROR_BODY_BYTES, deadline)
                 .await?;
+        let body = maybe_decompress_bytes(gzip_encoded, body, MAX_ERROR_BODY_BYTES)?;
         let body_str = String::from_utf8_lossy(&body);
-        Err(Error::Server(parse_server_error(
-            status.as_u16(),
-            &body_str,
-            in_tx,
-        )))
+        Err(Error::Server(
+            parse_server_error(status.as_u16(), &body_str, in_tx).with_retry_after(retry_after),
+        ))
     }
 
     async fn execute_single(
@@ -366,6 +502,11 @@ impl HttpTransport {
         idx: usize,
         req: &TransportRequest,
     ) -> Result<TransportResponse> {
+        validate_settings(&req.settings)?;
+        if let Some(qid) = req.query_id.as_deref() {
+            validate_query_id(qid)?;
+        }
+
         let ep = &self.endpoints[idx];
         let mut query_pairs: Vec<(String, String)> = Vec::new();
 
@@ -389,6 +530,9 @@ impl HttpTransport {
             }
             query_pairs.push((format!("param_{k}"), v.clone()));
         }
+        for (k, v) in &req.settings {
+            query_pairs.push((k.clone(), v.clone()));
+        }
 
         let (method, body, content_type) = if req.read_only {
             query_pairs.push(("query".to_string(), req.sql.clone()));
@@ -402,13 +546,26 @@ impl HttpTransport {
         };
 
         let uri = build_uri(ep, &query_pairs);
-        let http_req = self.build_request(method, &uri, &req.headers, content_type, true, body)?;
+        let http_req = self.build_request(
+            method,
+            &uri,
+            &req.headers,
+            content_type,
+            true,
+            req.compression,
+            req.query_id.as_deref(),
+            body,
+        )?;
         let deadline = make_deadline(req.timeout.or(self.default_query_timeout));
         let resp = self.send_with_deadline(http_req, deadline).await?;
 
         let status = resp.status();
         check_not_redirect(status)?;
         let in_transaction = parse_in_transaction_header(resp.headers());
+        let retry_after = parse_retry_after_header(resp.headers());
+        let gzip_encoded = is_gzip_encoded(resp.headers());
+        let resolved_query_id =
+            parse_query_id_header(resp.headers()).or_else(|| req.query_id.clone());
         let content_type_hdr = resp
             .headers()
             .get(CONTENT_TYPE)
@@ -427,20 +584,24 @@ impl HttpTransport {
             let err_bytes =
                 read_limited_body_with_deadline(resp.into_body(), MAX_ERROR_BODY_BYTES, deadline)
                     .await?;
+            let err_bytes = maybe_decompress_bytes(gzip_encoded, err_bytes, MAX_ERROR_BODY_BYTES)?;
             let err_text = String::from_utf8_lossy(&err_bytes);
-            return Err(Error::Server(parse_server_error(
-                status.as_u16(),
-                &err_text,
-                in_transaction,
-            )));
+            return Err(Error::Server(
+                parse_server_error(status.as_u16(), &err_text, in_transaction)
+                    .with_retry_after(retry_after),
+            ));
         }
+
+        let raw_stream = incoming_to_byte_stream(resp.into_body(), deadline);
+        let body_stream = maybe_decompress_stream(gzip_encoded, raw_stream)?;
 
         Ok(TransportResponse {
             status: status.as_u16(),
             content_type: content_type_hdr,
             endpoint: ep.base_url(),
             in_transaction,
-            body: incoming_to_byte_stream(resp.into_body(), deadline),
+            query_id: resolved_query_id,
+            body: body_stream,
         })
     }
 }
@@ -453,10 +614,15 @@ impl Transport for HttpTransport {
             for idx in order {
                 match self.ping_single(idx, timeout).await {
                     Ok(res) => {
+                        self.health.record_success(idx);
                         self.active_endpoint.store(idx, Ordering::Relaxed);
                         return Ok(res);
                     }
                     Err(err) => {
+                        if is_cooldown_eligible_error(&err, true) {
+                            let retry_after = err.as_server().and_then(|s| s.retry_after);
+                            self.health.record_failure(idx, retry_after);
+                        }
                         let failover = should_failover_error(&err, true);
                         last_err = Some(err);
                         if !failover {
@@ -481,10 +647,15 @@ impl Transport for HttpTransport {
             for idx in order {
                 match self.execute_single(idx, &req).await {
                     Ok(resp) => {
+                        self.health.record_success(idx);
                         self.active_endpoint.store(idx, Ordering::Relaxed);
                         return Ok(resp);
                     }
                     Err(err) => {
+                        if is_cooldown_eligible_error(&err, req.read_only) {
+                            let retry_after = err.as_server().and_then(|s| s.retry_after);
+                            self.health.record_failure(idx, retry_after);
+                        }
                         let can_failover = req.session.as_ref().map_or(true, |s| !s.check)
                             && should_failover_error(&err, req.read_only);
                         last_err = Some(err);
@@ -505,6 +676,11 @@ impl Transport for HttpTransport {
 
     fn insert(&self, req: InsertRequest) -> BoxFuture<'_, Result<TransportInsertResponse>> {
         Box::pin(async move {
+            validate_settings(&req.settings)?;
+            if let Some(qid) = req.query_id.as_deref() {
+                validate_query_id(qid)?;
+            }
+
             let order = self.endpoint_order(req.session.as_ref());
             if order.is_empty() {
                 return Err(Error::Connection {
@@ -535,6 +711,9 @@ impl Transport for HttpTransport {
                 }
                 query_pairs.push((format!("param_{k}"), v.clone()));
             }
+            for (k, v) in &req.settings {
+                query_pairs.push((k.clone(), v.clone()));
+            }
             query_pairs.push(("query".to_string(), req.query));
 
             let shared_body = Arc::new(Mutex::new(req.body));
@@ -554,6 +733,8 @@ impl Transport for HttpTransport {
                     &req.headers,
                     Some("application/octet-stream"),
                     true,
+                    false,
+                    req.query_id.as_deref(),
                     body,
                 )?;
                 match self.send_with_deadline(http_req, deadline).await {
@@ -561,6 +742,10 @@ impl Transport for HttpTransport {
                         let status = resp.status();
                         check_not_redirect(status)?;
                         let in_transaction = parse_in_transaction_header(resp.headers());
+                        let retry_after = parse_retry_after_header(resp.headers());
+                        let gzip_encoded = is_gzip_encoded(resp.headers());
+                        let resolved_query_id =
+                            parse_query_id_header(resp.headers()).or_else(|| req.query_id.clone());
 
                         // Post-response session pinning (never pin before server responds).
                         if let Some(sess) = &req.session {
@@ -576,12 +761,19 @@ impl Transport for HttpTransport {
                                 deadline,
                             )
                             .await?;
+                            let err_bytes = maybe_decompress_bytes(
+                                gzip_encoded,
+                                err_bytes,
+                                MAX_ERROR_BODY_BYTES,
+                            )?;
                             let err_text = String::from_utf8_lossy(&err_bytes);
-                            let err = Error::Server(parse_server_error(
-                                status.as_u16(),
-                                &err_text,
-                                in_transaction,
-                            ));
+                            let err = Error::Server(
+                                parse_server_error(status.as_u16(), &err_text, in_transaction)
+                                    .with_retry_after(retry_after),
+                            );
+                            if is_cooldown_eligible_error(&err, false) {
+                                self.health.record_failure(idx, retry_after);
+                            }
                             let can_failover = can_failover_session
                                 && !body_consumed.load(Ordering::Acquire)
                                 && err.is_cluster_failover();
@@ -599,14 +791,19 @@ impl Transport for HttpTransport {
                             deadline,
                         )
                         .await?;
+                        self.health.record_success(idx);
                         self.active_endpoint.store(idx, Ordering::Relaxed);
                         return Ok(TransportInsertResponse {
                             status: status.as_u16(),
                             endpoint: ep.base_url(),
                             in_transaction,
+                            query_id: resolved_query_id,
                         });
                     }
                     Err(err) => {
+                        if is_cooldown_eligible_error(&err, false) {
+                            self.health.record_failure(idx, None);
+                        }
                         let can_failover = can_failover_session
                             && !body_consumed.load(Ordering::Acquire)
                             && err.is_pre_connect();
@@ -639,26 +836,39 @@ impl Transport for HttpTransport {
             });
 
             let ep = &self.endpoints[idx];
+            // Contract §1.2: NEVER emit query settings on `session_close=1`.
             let query_pairs = vec![
                 ("session_id".to_string(), session_id.clone()),
                 ("session_close".to_string(), "1".to_string()),
             ];
             let uri = build_uri(ep, &query_pairs);
-            let http_req =
-                self.build_request(Method::POST, &uri, &headers, None, true, empty_body())?;
+            let http_req = self.build_request(
+                Method::POST,
+                &uri,
+                &headers,
+                None,
+                true,
+                false,
+                None,
+                empty_body(),
+            )?;
             let deadline = make_deadline(timeout.or(Some(self.ping_timeout)));
             let resp = self.send_with_deadline(http_req, deadline).await?;
             let status = resp.status();
             check_not_redirect(status)?;
+            let retry_after = parse_retry_after_header(resp.headers());
             let body =
                 read_limited_body_with_deadline(resp.into_body(), MAX_ERROR_BODY_BYTES, deadline)
                     .await?;
             if status.is_success() {
+                self.health.record_success(idx);
                 self.pins.forget(&session_id);
                 return Ok(());
             }
             let body_str = String::from_utf8_lossy(&body);
-            let err = Error::Server(parse_server_error(status.as_u16(), &body_str, None));
+            let err = Error::Server(
+                parse_server_error(status.as_u16(), &body_str, None).with_retry_after(retry_after),
+            );
             if !err.is_code(crate::error::ErrorCode::INVALID_TRANSACTION_STATE) {
                 self.pins.forget(&session_id);
             }
@@ -669,8 +879,21 @@ impl Transport for HttpTransport {
     fn close(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             self.pins.clear();
+            self.health.clear();
             Ok(())
         })
+    }
+}
+
+fn is_cooldown_eligible_error(err: &Error, is_read_only: bool) -> bool {
+    match err {
+        Error::Connection {
+            dial_failed: true, ..
+        } => true,
+        Error::Server(s) => {
+            s.is_cluster_failover() || (is_read_only && matches!(s.http_status, 502 | 503))
+        }
+        _ => false,
     }
 }
 
@@ -729,6 +952,166 @@ fn parse_in_transaction_header(headers: &http::HeaderMap) -> Option<bool> {
         "0" | "false" | "FALSE" => Some(false),
         _ => None,
     }
+}
+
+fn parse_query_id_header(headers: &http::HeaderMap) -> Option<String> {
+    let val = headers
+        .get("x-coordinatordb-query-id")?
+        .to_str()
+        .ok()?
+        .trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+fn parse_retry_after_header(headers: &http::HeaderMap) -> Option<Duration> {
+    let val = headers.get(RETRY_AFTER)?.to_str().ok()?;
+    parse_retry_after(val, SystemTime::now())
+}
+
+fn is_gzip_encoded(headers: &http::HeaderMap) -> bool {
+    headers.get_all(CONTENT_ENCODING).iter().any(|val| {
+        val.to_str().ok().is_some_and(|s| {
+            s.split(',').any(|tok| {
+                let t = tok.trim();
+                t.eq_ignore_ascii_case("gzip") || t.eq_ignore_ascii_case("x-gzip")
+            })
+        })
+    })
+}
+
+#[cfg(feature = "gzip")]
+fn maybe_decompress_bytes(gzip_encoded: bool, raw: Vec<u8>, limit: usize) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    if !gzip_encoded || raw.is_empty() {
+        return Ok(raw);
+    }
+    let mut decoder = flate2::read::MultiGzDecoder::new(raw.as_slice()).take(limit as u64);
+    let mut out = Vec::new();
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|e| Error::Protocol(format!("failed decompressing gzip response body: {e}")))?;
+    Ok(out)
+}
+
+#[cfg(not(feature = "gzip"))]
+fn maybe_decompress_bytes(gzip_encoded: bool, raw: Vec<u8>, _limit: usize) -> Result<Vec<u8>> {
+    if gzip_encoded {
+        return Err(Error::InvalidConfig(
+            "received Content-Encoding: gzip response, but the `gzip` Cargo feature is disabled"
+                .to_string(),
+        ));
+    }
+    Ok(raw)
+}
+
+#[cfg(feature = "gzip")]
+fn maybe_decompress_stream(gzip_encoded: bool, stream: ByteStream) -> Result<ByteStream> {
+    use std::io::Write as _;
+
+    if !gzip_encoded {
+        return Ok(stream);
+    }
+
+    const INPUT_SLICE_BYTES: usize = 4096;
+
+    struct GzipByteStream {
+        inner: ByteStream,
+        decoder: Option<flate2::write::MultiGzDecoder<Vec<u8>>>,
+        pending_in: Bytes,
+        saw_any_bytes: bool,
+        done: bool,
+    }
+
+    impl Stream for GzipByteStream {
+        type Item = Result<Bytes>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            loop {
+                if self.done {
+                    return Poll::Ready(None);
+                }
+
+                // Drain any pending compressed bytes incrementally in bounded slices.
+                while !self.pending_in.is_empty() {
+                    let take = self.pending_in.len().min(INPUT_SLICE_BYTES);
+                    let slice = self.pending_in.split_to(take);
+                    let Some(dec) = self.decoder.as_mut() else {
+                        self.done = true;
+                        return Poll::Ready(None);
+                    };
+                    if let Err(e) = dec.write_all(&slice) {
+                        self.done = true;
+                        self.decoder = None;
+                        return Poll::Ready(Some(Err(Error::Protocol(format!(
+                            "gzip decompression error: {e}"
+                        )))));
+                    }
+                    if !dec.get_ref().is_empty() {
+                        let out = std::mem::take(dec.get_mut());
+                        return Poll::Ready(Some(Ok(Bytes::from(out))));
+                    }
+                }
+
+                match self.inner.as_mut().poll_next(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Some(Ok(chunk))) => {
+                        if !chunk.is_empty() {
+                            self.saw_any_bytes = true;
+                            self.pending_in = chunk;
+                        }
+                    }
+                    Poll::Ready(Some(Err(err))) => {
+                        self.done = true;
+                        self.decoder = None;
+                        return Poll::Ready(Some(Err(err)));
+                    }
+                    Poll::Ready(None) => {
+                        self.done = true;
+                        let Some(dec) = self.decoder.take() else {
+                            return Poll::Ready(None);
+                        };
+                        if !self.saw_any_bytes {
+                            return Poll::Ready(None);
+                        }
+                        match dec.finish() {
+                            Ok(out) if !out.is_empty() => {
+                                return Poll::Ready(Some(Ok(Bytes::from(out))));
+                            }
+                            Ok(_) => return Poll::Ready(None),
+                            Err(e) => {
+                                return Poll::Ready(Some(Err(Error::Protocol(format!(
+                                    "gzip stream trailer/decompression error: {e}"
+                                )))));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(Box::pin(GzipByteStream {
+        inner: stream,
+        decoder: Some(flate2::write::MultiGzDecoder::new(Vec::new())),
+        pending_in: Bytes::new(),
+        saw_any_bytes: false,
+        done: false,
+    }))
+}
+
+#[cfg(not(feature = "gzip"))]
+fn maybe_decompress_stream(gzip_encoded: bool, stream: ByteStream) -> Result<ByteStream> {
+    if gzip_encoded {
+        return Err(Error::InvalidConfig(
+            "received Content-Encoding: gzip response, but the `gzip` Cargo feature is disabled"
+                .to_string(),
+        ));
+    }
+    Ok(stream)
 }
 
 fn build_uri(ep: &Endpoint, query_pairs: &[(String, String)]) -> String {

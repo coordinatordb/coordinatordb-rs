@@ -32,10 +32,38 @@ struct TxInner {
 
 /// Interactive MVCC Snapshot Isolation (`REPEATABLE READ`) transaction.
 ///
+/// Prefer [`crate::Client::transaction`] (or [`Session::transaction`]) for automatic
+/// `COMMIT` / `ROLLBACK` cleanup and optional retry on [`ErrorCode::TRANSACTION_CONFLICT`], or
+/// open manually via [`crate::Client::begin_transaction`] / [`Session::begin_transaction`].
+///
 /// Cheaply cloneable handle backed by a stateful [`Session`]. Implements [`crate::Executor`]
-/// (`query`, `exec`, `insert`, `batch`, `export`), plus transaction control methods
-/// (`session_id`, `in_transaction`, `savepoint`, `with_savepoint`, `rollback_to`,
-/// `release_savepoint`, `commit`, `rollback`).
+/// ([`Tx::query`], [`Tx::exec`], [`Tx::insert`], [`Tx::batch`], [`Tx::export`]), plus transaction
+/// control methods ([`Tx::session_id`], [`Tx::in_transaction`], [`Tx::savepoint`],
+/// [`Tx::with_savepoint`], [`Tx::rollback_to`], [`Tx::release_savepoint`], [`Tx::commit`],
+/// [`Tx::rollback`]).
+///
+/// # Examples
+///
+/// ```no_run
+/// use coordinatordb::{Client, RequestOptions, TxOptions, Value};
+///
+/// # async fn example(db: &Client) -> coordinatordb::Result<()> {
+/// db.transaction(TxOptions::default().with_max_retries(3), |tx| async move {
+///     let bal: i64 = tx
+///         .query("SELECT balance FROM accounts WHERE id = 1")
+///         .await?
+///         .scalar()
+///         .await?;
+///     tx.exec_with(
+///         "UPDATE accounts SET balance = ? WHERE id = 1",
+///         RequestOptions::default().with_arg(Value::Int(bal + 10)),
+///     )
+///     .await?;
+///     Ok(())
+/// })
+/// .await
+/// # }
+/// ```
 #[derive(Debug, Clone)]
 pub struct Tx {
     inner: Arc<TxInner>,
@@ -84,6 +112,22 @@ impl Tx {
         self.ensure_open()?;
         let opts = self.apply_request_opts(opts);
         self.inner.session.query_with(sql, opts).await
+    }
+
+    /// Executes a result-producing SQL query inside this transaction and deserializes all rows into `Vec<T>` via `serde`.
+    #[cfg(feature = "serde")]
+    pub async fn query_as<T: serde::de::DeserializeOwned>(&self, sql: &str) -> Result<Vec<T>> {
+        self.query(sql).await?.all_as::<T>().await
+    }
+
+    /// Executes a result-producing SQL query with [`RequestOptions`] inside this transaction and deserializes all rows into `Vec<T>` via `serde`.
+    #[cfg(feature = "serde")]
+    pub async fn query_as_with<T: serde::de::DeserializeOwned>(
+        &self,
+        sql: &str,
+        opts: RequestOptions,
+    ) -> Result<Vec<T>> {
+        self.query_with(sql, opts).await?.all_as::<T>().await
     }
 
     /// Executes a DDL/DML SQL statement inside this transaction.
@@ -231,6 +275,23 @@ impl Tx {
     ///
     /// Executes `SAVEPOINT <quoted>`, invokes `f(tx)`, executes `RELEASE SAVEPOINT <quoted>` on
     /// `Ok`, or best-effort `ROLLBACK TO SAVEPOINT <quoted>` on `Err` (propagating the original error).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use coordinatordb::{Client, TxOptions, Value};
+    ///
+    /// # async fn example(db: &Client) -> coordinatordb::Result<()> {
+    /// db.transaction(TxOptions::default(), |tx| async move {
+    ///     tx.with_savepoint("sp1", |tx| async move {
+    ///         tx.insert("events", vec![vec![Value::Uint(1)]]).await?;
+    ///         Ok(())
+    ///     })
+    ///     .await
+    /// })
+    /// .await
+    /// # }
+    /// ```
     pub async fn with_savepoint<F, Fut, T>(&self, name: &str, f: F) -> Result<T>
     where
         F: FnOnce(Tx) -> Fut,

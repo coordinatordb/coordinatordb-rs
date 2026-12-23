@@ -30,6 +30,188 @@ pub const DEFAULT_DATABASE: &str = "default";
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default idle session timeout (`60s`).
 pub const DEFAULT_SESSION_TIMEOUT_SECS: u64 = 60;
+/// Default endpoint cooldown duration for multi-endpoint failover (`5s`).
+pub const DEFAULT_FAILOVER_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// Formatted CoordinatorDB per-query `SETTINGS` value (`CLIENT_CONTRACT.md` §1.2).
+///
+/// Booleans encode as `"1"` / `"0"` (matching CoordinatorDB `http.rs::parse_http_bool`),
+/// integers and floats encode as base-10 strings, and strings pass through raw.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SettingValue(String);
+
+impl SettingValue {
+    /// Returns the formatted wire string value.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consumes `self` and returns the formatted wire `String`.
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl std::fmt::Display for SettingValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<SettingValue> for String {
+    fn from(v: SettingValue) -> Self {
+        v.0
+    }
+}
+
+impl From<bool> for SettingValue {
+    fn from(v: bool) -> Self {
+        Self(if v { "1" } else { "0" }.to_string())
+    }
+}
+impl From<i8> for SettingValue {
+    fn from(v: i8) -> Self {
+        Self(v.to_string())
+    }
+}
+impl From<i16> for SettingValue {
+    fn from(v: i16) -> Self {
+        Self(v.to_string())
+    }
+}
+impl From<i32> for SettingValue {
+    fn from(v: i32) -> Self {
+        Self(v.to_string())
+    }
+}
+impl From<i64> for SettingValue {
+    fn from(v: i64) -> Self {
+        Self(v.to_string())
+    }
+}
+impl From<i128> for SettingValue {
+    fn from(v: i128) -> Self {
+        Self(v.to_string())
+    }
+}
+impl From<isize> for SettingValue {
+    fn from(v: isize) -> Self {
+        Self(v.to_string())
+    }
+}
+impl From<u8> for SettingValue {
+    fn from(v: u8) -> Self {
+        Self(v.to_string())
+    }
+}
+impl From<u16> for SettingValue {
+    fn from(v: u16) -> Self {
+        Self(v.to_string())
+    }
+}
+impl From<u32> for SettingValue {
+    fn from(v: u32) -> Self {
+        Self(v.to_string())
+    }
+}
+impl From<u64> for SettingValue {
+    fn from(v: u64) -> Self {
+        Self(v.to_string())
+    }
+}
+impl From<u128> for SettingValue {
+    fn from(v: u128) -> Self {
+        Self(v.to_string())
+    }
+}
+impl From<usize> for SettingValue {
+    fn from(v: usize) -> Self {
+        Self(v.to_string())
+    }
+}
+impl From<f32> for SettingValue {
+    fn from(v: f32) -> Self {
+        Self(v.to_string())
+    }
+}
+impl From<f64> for SettingValue {
+    fn from(v: f64) -> Self {
+        Self(v.to_string())
+    }
+}
+impl From<&str> for SettingValue {
+    fn from(v: &str) -> Self {
+        Self(v.to_string())
+    }
+}
+impl From<String> for SettingValue {
+    fn from(v: String) -> Self {
+        Self(v)
+    }
+}
+impl From<&String> for SettingValue {
+    fn from(v: &String) -> Self {
+        Self(v.clone())
+    }
+}
+
+/// Validates a single CoordinatorDB per-query setting name (`CLIENT_CONTRACT.md` §1.2).
+///
+/// Rejects empty/whitespace names and reserved HTTP query parameter names
+/// (`query`, `database`, `session_id`, `session_timeout`, `session_check`, `session_close`,
+/// or anything starting with `param_`).
+pub(crate) fn validate_setting_name(name: &str) -> Result<()> {
+    if name.trim().is_empty() {
+        return Err(Error::InvalidConfig(
+            "query setting name cannot be empty".to_string(),
+        ));
+    }
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "query" | "database" | "session_id" | "session_timeout" | "session_check" | "session_close"
+    ) || lower.starts_with("param_")
+    {
+        return Err(Error::InvalidConfig(format!(
+            "query setting name {name:?} is reserved by CoordinatorDB HTTP protocol"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates every key in a per-query settings map.
+pub(crate) fn validate_settings(settings: &BTreeMap<String, String>) -> Result<()> {
+    for key in settings.keys() {
+        validate_setting_name(key)?;
+    }
+    Ok(())
+}
+
+/// Merges per-request settings over base (client/session) settings and validates all keys.
+pub(crate) fn merge_settings(
+    base: &BTreeMap<String, String>,
+    overlay: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let mut out = base.clone();
+    for (k, v) in overlay {
+        out.insert(k.clone(), v.clone());
+    }
+    validate_settings(&out)?;
+    Ok(out)
+}
+
+/// Validates a query correlation ID for `X-CoordinatorDB-Query-Id` (`CLIENT_CONTRACT.md` §1.3).
+pub(crate) fn validate_query_id(id: &str) -> Result<()> {
+    if id.trim().is_empty() {
+        return Err(Error::InvalidConfig("query_id cannot be empty".to_string()));
+    }
+    if id.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err(Error::InvalidConfig(
+            "query_id cannot contain CR, LF, or NUL bytes".to_string(),
+        ));
+    }
+    Ok(())
+}
 
 /// HTTP Basic authentication credentials.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -198,6 +380,14 @@ pub struct Options {
     pub client_name: String,
     /// Extra static HTTP headers sent on every request.
     pub headers: BTreeMap<String, String>,
+    /// Client-scoped per-query CoordinatorDB `SETTINGS` emitted as URL query params `&<name>=<val>`.
+    pub settings: BTreeMap<String, String>,
+    /// Opt-in HTTP response compression (`Accept-Encoding: gzip` + O(1) streaming decompression).
+    pub compression: bool,
+    /// Optional default query correlation ID sent as `X-CoordinatorDB-Query-Id`.
+    pub query_id: Option<String>,
+    /// Multi-endpoint health-aware cooldown duration (default `5s`; `Duration::ZERO` disables cooldown).
+    pub failover_cooldown: Duration,
     /// Opt-in retry policy for safe read-only queries and `ping`.
     pub retry: RetryPolicy,
     /// Lifecycle observability hooks invoked in registration order.
@@ -219,6 +409,10 @@ impl Default for Options {
             path_prefix: String::new(),
             client_name: DEFAULT_USER_AGENT.to_string(),
             headers: BTreeMap::new(),
+            settings: BTreeMap::new(),
+            compression: false,
+            query_id: None,
+            failover_cooldown: DEFAULT_FAILOVER_COOLDOWN,
             retry: RetryPolicy::default(),
             hooks: Vec::new(),
         }
@@ -425,7 +619,30 @@ impl TxOptions {
     }
 }
 
-/// Per-request execution options (`query_with`, `exec_with`, `export_with`).
+/// Per-request execution options ([`crate::Client::query_with`], [`crate::Client::exec_with`],
+/// [`crate::Client::export_with`]).
+///
+/// Supports positional `?` arguments ([`RequestOptions::with_arg`]), server-side named
+/// `{name:Type}` parameters ([`RequestOptions::with_param`]), per-query CoordinatorDB `SETTINGS`
+/// ([`RequestOptions::with_setting`]), correlation IDs ([`RequestOptions::with_query_id`]), and
+/// per-call timeout/header overrides.
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+/// use coordinatordb::RequestOptions;
+///
+/// let opts = RequestOptions::default()
+///     .with_param("kind", "buy")
+///     .with_setting("max_workers", 4)
+///     .with_query_id("req-42")
+///     .with_timeout(Duration::from_secs(10))
+///     .read_only(true);
+///
+/// assert_eq!(opts.query_id.as_deref(), Some("req-42"));
+/// assert_eq!(opts.settings.get("max_workers").map(String::as_str), Some("4"));
+/// ```
 #[derive(Debug, Clone, Default)]
 pub struct RequestOptions {
     /// Override target database for stateless requests.
@@ -440,6 +657,10 @@ pub struct RequestOptions {
     pub timeout: Option<Duration>,
     /// Extra per-request HTTP headers.
     pub headers: BTreeMap<String, String>,
+    /// Per-request CoordinatorDB `SETTINGS` merged over client-scoped settings (per-request wins).
+    pub settings: BTreeMap<String, String>,
+    /// Optional per-request query correlation ID (`X-CoordinatorDB-Query-Id`).
+    pub query_id: Option<String>,
     /// Override lossless raw `Vec<u8>` decoding for `String`/`FixedString` columns (and inside composites).
     pub raw_strings: Option<bool>,
 }
@@ -512,6 +733,31 @@ impl RequestOptions {
     /// Convenience builder setting raw lossless binary string mode.
     pub fn raw_strings(mut self, raw: bool) -> Self {
         self.raw_strings = Some(raw);
+        self
+    }
+
+    /// Convenience builder adding a per-request CoordinatorDB `SETTINGS` key-value pair.
+    pub fn with_setting(mut self, name: impl Into<String>, value: impl Into<SettingValue>) -> Self {
+        self.settings
+            .insert(name.into(), value.into().into_string());
+        self
+    }
+
+    /// Convenience builder merging multiple per-request CoordinatorDB `SETTINGS` entries.
+    pub fn with_settings<K, V>(mut self, settings: impl IntoIterator<Item = (K, V)>) -> Self
+    where
+        K: Into<String>,
+        V: Into<SettingValue>,
+    {
+        for (k, v) in settings {
+            self.settings.insert(k.into(), v.into().into_string());
+        }
+        self
+    }
+
+    /// Convenience builder setting a per-request query correlation ID (`X-CoordinatorDB-Query-Id`).
+    pub fn with_query_id(mut self, id: impl Into<String>) -> Self {
+        self.query_id = Some(id.into());
         self
     }
 }
@@ -690,6 +936,10 @@ pub struct InsertOptions {
     pub timeout: Option<Duration>,
     /// Extra per-request HTTP headers.
     pub headers: BTreeMap<String, String>,
+    /// Per-request CoordinatorDB `SETTINGS` merged over client-scoped settings (e.g. `async_insert`, `wait_for_async_insert`).
+    pub settings: BTreeMap<String, String>,
+    /// Optional per-request query correlation ID (`X-CoordinatorDB-Query-Id`).
+    pub query_id: Option<String>,
 }
 
 impl InsertOptions {
@@ -751,6 +1001,31 @@ impl InsertOptions {
         self.read_only = Some(ro);
         self
     }
+
+    /// Adds a per-request CoordinatorDB `SETTINGS` entry (e.g. `async_insert`, `wait_for_async_insert`).
+    pub fn with_setting(mut self, name: impl Into<String>, value: impl Into<SettingValue>) -> Self {
+        self.settings
+            .insert(name.into(), value.into().into_string());
+        self
+    }
+
+    /// Merges multiple per-request CoordinatorDB `SETTINGS` entries.
+    pub fn with_settings<K, V>(mut self, settings: impl IntoIterator<Item = (K, V)>) -> Self
+    where
+        K: Into<String>,
+        V: Into<SettingValue>,
+    {
+        for (k, v) in settings {
+            self.settings.insert(k.into(), v.into().into_string());
+        }
+        self
+    }
+
+    /// Sets a per-request query correlation ID (`X-CoordinatorDB-Query-Id`).
+    pub fn with_query_id(mut self, id: impl Into<String>) -> Self {
+        self.query_id = Some(id.into());
+        self
+    }
 }
 
 /// Options for streaming batch inserts (`batch(target, BatchOptions)`).
@@ -766,6 +1041,10 @@ pub struct BatchOptions {
     pub database: Option<String>,
     /// Extra HTTP headers for the batch request.
     pub headers: BTreeMap<String, String>,
+    /// Per-request CoordinatorDB `SETTINGS` merged over client-scoped settings.
+    pub settings: BTreeMap<String, String>,
+    /// Optional query correlation ID (`X-CoordinatorDB-Query-Id`).
+    pub query_id: Option<String>,
     /// Optional timeout for the streaming batch request.
     pub timeout: Option<Duration>,
 }
@@ -778,6 +1057,8 @@ impl Default for BatchOptions {
             batch_size: 1000,
             database: None,
             headers: BTreeMap::new(),
+            settings: BTreeMap::new(),
+            query_id: None,
             timeout: None,
         }
     }
@@ -819,6 +1100,31 @@ impl BatchOptions {
         self.headers.insert(name.into(), value.into());
         self
     }
+
+    /// Adds a per-request CoordinatorDB `SETTINGS` entry for this batch request.
+    pub fn with_setting(mut self, name: impl Into<String>, value: impl Into<SettingValue>) -> Self {
+        self.settings
+            .insert(name.into(), value.into().into_string());
+        self
+    }
+
+    /// Merges multiple per-request CoordinatorDB `SETTINGS` entries for this batch request.
+    pub fn with_settings<K, V>(mut self, settings: impl IntoIterator<Item = (K, V)>) -> Self
+    where
+        K: Into<String>,
+        V: Into<SettingValue>,
+    {
+        for (k, v) in settings {
+            self.settings.insert(k.into(), v.into().into_string());
+        }
+        self
+    }
+
+    /// Sets a query correlation ID (`X-CoordinatorDB-Query-Id`) for this batch request.
+    pub fn with_query_id(mut self, id: impl Into<String>) -> Self {
+        self.query_id = Some(id.into());
+        self
+    }
 }
 
 /// Parses a canonical CoordinatorDB DSN into [`Options`].
@@ -829,6 +1135,26 @@ impl BatchOptions {
 /// - `https://...`
 /// - `coordinatordb+http://...`
 /// - `coordinatordb+https://...`
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+/// use coordinatordb::parse_dsn;
+///
+/// # fn main() -> coordinatordb::Result<()> {
+/// let opts = parse_dsn(
+///     "coordinatordb://analyst:secret@node1:24702,node2:24702/analytics?read_only=true&query_timeout=5s&header.X-Team=core",
+/// )?;
+/// assert_eq!(opts.database, "analytics");
+/// assert_eq!(opts.addrs, vec!["node1:24702", "node2:24702"]);
+/// assert_eq!(opts.auth.username, "analyst");
+/// assert!(opts.read_only);
+/// assert_eq!(opts.query_timeout, Some(Duration::from_secs(5)));
+/// assert_eq!(opts.headers.get("X-Team").map(String::as_str), Some("core"));
+/// # Ok(())
+/// # }
+/// ```
 pub fn parse_dsn(dsn: &str) -> Result<Options> {
     let trimmed = dsn.trim();
     if trimmed.is_empty() {

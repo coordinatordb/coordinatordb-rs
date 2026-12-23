@@ -15,6 +15,17 @@ use crate::types::Value;
 /// CoordinatorDB's lexer (`token.rs::quoted_ident`) interprets backslash escapes inside
 /// double-quoted identifiers, so escaping only `"` without `\` would allow breaking out
 /// of the identifier via `a\"; ...`.
+///
+/// For composable query construction, see [`crate::SqlFragment::ident`] and [`crate::SqlBuilder`].
+///
+/// # Examples
+///
+/// ```
+/// use coordinatordb::sql::quote_identifier;
+///
+/// assert_eq!(quote_identifier("events"), r#""events""#);
+/// assert_eq!(quote_identifier(r#"a\"b"#), r#""a\\""b""#);
+/// ```
 pub fn quote_identifier(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 2);
     out.push('"');
@@ -527,7 +538,26 @@ pub fn count_placeholders(sql: &str) -> usize {
 }
 
 /// Replaces positional `?` placeholders outside quotes, dollar-quotes, and comments
-/// with safe CoordinatorDB SQL literals.
+/// with safe CoordinatorDB SQL literals via [`format_sql_literal`].
+///
+/// # Examples
+///
+/// ```
+/// use coordinatordb::sql::bind_positional_args;
+/// use coordinatordb::Value;
+///
+/// # fn main() -> coordinatordb::Result<()> {
+/// let bound = bind_positional_args(
+///     "SELECT '?' AS lit, * FROM events WHERE kind = ? AND id >= ?",
+///     &[Value::from("O'Reilly"), Value::Uint(10)],
+/// )?;
+/// assert_eq!(
+///     bound,
+///     r"SELECT '?' AS lit, * FROM events WHERE kind = 'O\'Reilly' AND id >= 10"
+/// );
+/// # Ok(())
+/// # }
+/// ```
 pub fn bind_positional_args(sql: &str, args: &[Value]) -> Result<String> {
     if args.is_empty() {
         return Ok(sql.to_string());
@@ -763,6 +793,23 @@ fn parse_column_item(seg: &str) -> Option<String> {
 }
 
 /// Encodes a [`Value`] as an exact CoordinatorDB SQL literal (`CLIENT_CONTRACT.md` §5.2).
+///
+/// # Examples
+///
+/// ```
+/// use coordinatordb::sql::format_sql_literal;
+/// use coordinatordb::{Decimal, Value};
+///
+/// # fn main() -> coordinatordb::Result<()> {
+/// assert_eq!(format_sql_literal(&Value::Null)?, "NULL");
+/// assert_eq!(format_sql_literal(&Value::from("it's"))?, r"'it\'s'");
+/// assert_eq!(
+///     format_sql_literal(&Value::Decimal(Decimal::parse("19.99")?))?,
+///     "CAST('19.99' AS Decimal(4, 2))"
+/// );
+/// # Ok(())
+/// # }
+/// ```
 pub fn format_sql_literal(value: &Value) -> Result<String> {
     match value {
         Value::Null => Ok("NULL".to_string()),

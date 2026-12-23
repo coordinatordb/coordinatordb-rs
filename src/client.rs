@@ -13,8 +13,8 @@ use crate::executor::{build_table_insert_sql, bytes_to_byte_stream};
 use crate::format::Format;
 use crate::hooks::{HookedTransport, Hooks};
 use crate::options::{
-    merge_headers_case_insensitive, parse_dsn, BatchOptions, InsertData, InsertOptions, Options,
-    RequestOptions, SessionOptions, TxOptions,
+    merge_headers_case_insensitive, merge_settings, parse_dsn, validate_query_id, BatchOptions,
+    InsertData, InsertOptions, Options, RequestOptions, SessionOptions, SettingValue, TxOptions,
 };
 use crate::rows::{drain_stream_checked, ExecResult, ExportResult, InsertResult, QueryResult};
 use crate::session::{encode_params, Session};
@@ -33,9 +33,34 @@ use crate::tx::{run_tx_on_session, Tx};
 ///
 /// Cheaply cloneable (`Arc`-backed) and `Send + Sync` for concurrent use across Tokio tasks.
 ///
-/// Immutable scoped modifiers (`with_database`, `with_read_only`, `with_timeout`, `with_headers`,
-/// `with_header`, `with_hook`, `with_raw_strings`) return lightweight scoped clones sharing the
-/// exact same underlying transport connection pool without tearing it down on scoped `close()`.
+/// Immutable scoped modifiers ([`Client::with_database`], [`Client::with_read_only`],
+/// [`Client::with_timeout`], [`Client::with_headers`], [`Client::with_header`],
+/// [`Client::with_setting`], [`Client::with_settings`], [`Client::with_compression`],
+/// [`Client::with_query_id`], [`Client::with_hook`], [`Client::with_raw_strings`]) return
+/// lightweight scoped clones sharing the exact same underlying transport connection pool without
+/// tearing it down on scoped [`Client::close`].
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::time::Duration;
+/// use coordinatordb::Client;
+///
+/// # async fn example() -> coordinatordb::Result<()> {
+/// let db = Client::connect("coordinatordb://127.0.0.1:24702/default")?;
+/// let analytics = db
+///     .with_database("analytics")
+///     .with_read_only(true)
+///     .with_timeout(Duration::from_secs(5));
+///
+/// let count: u64 = analytics.query("SELECT count() FROM events").await?.scalar().await?;
+/// println!("events = {count}");
+///
+/// analytics.close().await?;
+/// db.close().await?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone)]
 pub struct Client {
     /// Shared underlying transport pool (HttpTransport or custom Transport, optionally wrapped in RetryTransport).
@@ -57,6 +82,21 @@ pub struct Client {
 impl Client {
     /// Connects to CoordinatorDB from a canonical DSN string
     /// (`coordinatordb://...`, `http://...`, `https://...`, `coordinatordb+http://...`, `coordinatordb+https://...`).
+    ///
+    /// See [`crate::parse_dsn`] for supported query parameters and [`Client::from_options`] for
+    /// programmatic configuration.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use coordinatordb::Client;
+    ///
+    /// # async fn example() -> coordinatordb::Result<()> {
+    /// let db = Client::connect("coordinatordb://analyst:secret@127.0.0.1:24702/app")?;
+    /// assert!(db.ping().await?.ok);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn connect(dsn: &str) -> Result<Self> {
         let opts = parse_dsn(dsn)?;
         Self::from_options(opts)
@@ -266,6 +306,96 @@ impl Client {
         self.scoped_clone(opts)
     }
 
+    /// Returns a new immutable [`Client`] with a per-query CoordinatorDB `SETTINGS` entry added/overridden
+    /// (`&<name>=<val>` on `GET /`, `POST /`, and streaming `INSERT`; never on `session_close=1`),
+    /// sharing the same connection pool and inheriting into [`Session`] and [`Tx`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use coordinatordb::Client;
+    ///
+    /// # async fn example(db: &Client) -> coordinatordb::Result<()> {
+    /// let tuned = db
+    ///     .with_setting("max_workers", 4)
+    ///     .with_setting("async_insert", true)
+    ///     .with_setting("wait_for_async_insert", true);
+    /// let n: u64 = tuned.query("SELECT 1").await?.scalar().await?;
+    /// assert_eq!(n, 1);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_setting(&self, name: impl Into<String>, value: impl Into<SettingValue>) -> Self {
+        let mut opts = (*self.options).clone();
+        opts.settings
+            .insert(name.into(), value.into().into_string());
+        self.scoped_clone(opts)
+    }
+
+    /// Returns a new immutable [`Client`] with multiple per-query CoordinatorDB `SETTINGS` entries
+    /// merged/overridden, sharing the same connection pool and inheriting into [`Session`] and [`Tx`].
+    pub fn with_settings<K, V>(&self, settings: impl IntoIterator<Item = (K, V)>) -> Self
+    where
+        K: Into<String>,
+        V: Into<SettingValue>,
+    {
+        let mut opts = (*self.options).clone();
+        for (k, v) in settings {
+            opts.settings.insert(k.into(), v.into().into_string());
+        }
+        self.scoped_clone(opts)
+    }
+
+    /// Returns a new immutable [`Client`] with optional HTTP response gzip compression toggled
+    /// (`Accept-Encoding: gzip` + O(1) streaming decompression), sharing the same connection pool.
+    ///
+    /// Requires the `gzip` Cargo feature (enabled by default); if built with
+    /// `--no-default-features`, enabling compression returns [`Error::InvalidConfig`] at request
+    /// time.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use coordinatordb::Client;
+    ///
+    /// # async fn example(db: &Client) -> coordinatordb::Result<()> {
+    /// let compressed = db.with_compression(true);
+    /// let rows = compressed.query("SELECT * FROM events LIMIT 100").await?.all().await?;
+    /// println!("fetched {} rows", rows.len());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_compression(&self, compression: bool) -> Self {
+        let mut opts = (*self.options).clone();
+        opts.compression = compression;
+        self.scoped_clone(opts)
+    }
+
+    /// Returns a new immutable [`Client`] with a default query correlation ID
+    /// (`X-CoordinatorDB-Query-Id`) attached, sharing the same connection pool and inheriting into
+    /// [`Session`] and [`Tx`].
+    ///
+    /// The server-echoed or sent ID is surfaced on [`ResponseMeta::query_id`] and lifecycle
+    /// [`Hooks`]. Per-request [`RequestOptions::with_query_id`] overrides this default.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use coordinatordb::Client;
+    ///
+    /// # async fn example(db: &Client) -> coordinatordb::Result<()> {
+    /// let traced = db.with_query_id("req-trace-42");
+    /// let res = traced.query("SELECT 1").await?;
+    /// assert_eq!(res.meta().query_id.as_deref(), Some("req-trace-42"));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_query_id(&self, query_id: impl Into<String>) -> Self {
+        let mut opts = (*self.options).clone();
+        opts.query_id = Some(query_id.into());
+        self.scoped_clone(opts)
+    }
+
     // -------------------------------------------------------------------------
     // Direct Execution Operations (`CLIENT_CONTRACT.md` §9.2)
     // -------------------------------------------------------------------------
@@ -287,9 +417,52 @@ impl Client {
             duration: start.elapsed(),
             http_status: resp.status,
             in_transaction: resp.in_transaction,
+            query_id: resp.query_id,
         };
         let raw_strings = opts.raw_strings.unwrap_or(self.options.raw_strings);
         QueryResult::from_stream(resp.body, &resp.content_type, meta, raw_strings, None).await
+    }
+
+    /// Executes a result-producing SQL query and deserializes all rows into `Vec<T>` via `serde`.
+    ///
+    /// For per-request parameters, timeouts, or settings, use [`Client::query_as_with`]. For
+    /// streaming or zero-dependency hydration, use [`Client::query`] with [`crate::FromRow`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use coordinatordb::{Client, Decimal};
+    /// use serde::Deserialize;
+    ///
+    /// #[derive(Debug, Deserialize)]
+    /// struct EventStats {
+    ///     kind: String,
+    ///     n: u64,
+    ///     total: Decimal,
+    /// }
+    ///
+    /// # async fn example(db: &Client) -> coordinatordb::Result<()> {
+    /// let stats: Vec<EventStats> = db
+    ///     .with_read_only(true)
+    ///     .query_as("SELECT kind, count() AS n, sum(amount) AS total FROM events GROUP BY kind")
+    ///     .await?;
+    /// println!("{} groups", stats.len());
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(feature = "serde")]
+    pub async fn query_as<T: serde::de::DeserializeOwned>(&self, sql: &str) -> Result<Vec<T>> {
+        self.query(sql).await?.all_as::<T>().await
+    }
+
+    /// Executes a result-producing SQL query with [`RequestOptions`] and deserializes all rows into `Vec<T>` via `serde`.
+    #[cfg(feature = "serde")]
+    pub async fn query_as_with<T: serde::de::DeserializeOwned>(
+        &self,
+        sql: &str,
+        opts: RequestOptions,
+    ) -> Result<Vec<T>> {
+        self.query_with(sql, opts).await?.all_as::<T>().await
     }
 
     /// Executes a DDL/DML SQL statement and drains the HTTP body to surface mid-stream errors.
@@ -306,12 +479,14 @@ impl Client {
         let status = resp.status;
         let endpoint = resp.endpoint;
         let in_transaction = resp.in_transaction;
+        let query_id = resp.query_id;
         drain_stream_checked(resp.body).await?;
         Ok(ExecResult::from_meta(ResponseMeta {
             endpoint,
             duration: start.elapsed(),
             http_status: status,
             in_transaction,
+            query_id,
         }))
     }
 
@@ -346,6 +521,8 @@ impl Client {
                     batch_size: opts.batch_size.unwrap_or(1000),
                     database: opts.database,
                     headers: opts.headers,
+                    settings: opts.settings,
+                    query_id: opts.query_id,
                     timeout: opts.timeout,
                 };
                 let mut batch = self.open_batch(table, true, batch_opts)?;
@@ -369,6 +546,8 @@ impl Client {
                     batch_size: opts.batch_size.unwrap_or(1000),
                     database: opts.database,
                     headers: opts.headers,
+                    settings: opts.settings,
+                    query_id: opts.query_id,
                     timeout: opts.timeout,
                 };
                 let mut batch = self.open_batch(table, true, batch_opts)?;
@@ -433,6 +612,7 @@ impl Client {
             duration: start.elapsed(),
             http_status: resp.status,
             in_transaction: resp.in_transaction,
+            query_id: resp.query_id,
         };
         Ok(ExportResult::new(resp.body, resp.content_type, meta, None))
     }
@@ -450,8 +630,11 @@ impl Client {
             self.options.session_timeout_secs,
             self.options.read_only,
             self.options.raw_strings,
+            self.options.compression,
             self.options.query_timeout,
             &self.options.headers,
+            &self.options.settings,
+            self.options.query_id.clone(),
             opts,
         )
     }
@@ -533,6 +716,11 @@ impl Client {
         let insert_sql = build_table_insert_sql(table, &opts.columns)?;
         let query = normalize_batch_insert_sql(&insert_sql, format)?;
         let encoded_params = encode_params(&opts.params)?;
+        let settings = merge_settings(&self.options.settings, &opts.settings)?;
+        let query_id = opts.query_id.or_else(|| self.options.query_id.clone());
+        if let Some(qid) = query_id.as_deref() {
+            validate_query_id(qid)?;
+        }
         let headers = merge_headers_case_insensitive([&self.options.headers, &opts.headers]);
         let req = InsertRequest {
             database: opts
@@ -543,6 +731,8 @@ impl Client {
             session: None,
             timeout: opts.timeout.or(self.options.query_timeout),
             headers,
+            settings,
+            query_id,
             body,
         };
         let resp = self.transport.insert(req).await?;
@@ -551,6 +741,7 @@ impl Client {
             duration: start.elapsed(),
             http_status: resp.status,
             in_transaction: resp.in_transaction,
+            query_id: resp.query_id,
         };
         Ok(InsertResult::new(0, 1, meta))
     }
@@ -561,6 +752,14 @@ impl Client {
             return Err(Error::InvalidConfig(
                 "cannot open batch on a read-only client".to_string(),
             ));
+        }
+        let settings = merge_settings(&self.options.settings, &opts.settings)?;
+        let query_id = opts
+            .query_id
+            .take()
+            .or_else(|| self.options.query_id.clone());
+        if let Some(qid) = query_id.as_deref() {
+            validate_query_id(qid)?;
         }
         let db = opts
             .database
@@ -577,6 +776,8 @@ impl Client {
             force_table,
             opts,
             headers,
+            settings,
+            query_id,
             None,
             None,
             None,
@@ -590,6 +791,14 @@ impl Client {
         opts: &RequestOptions,
     ) -> Result<crate::transport::TransportResponse> {
         let encoded_params = encode_params(&opts.params)?;
+        let settings = merge_settings(&self.options.settings, &opts.settings)?;
+        let query_id = opts
+            .query_id
+            .clone()
+            .or_else(|| self.options.query_id.clone());
+        if let Some(qid) = query_id.as_deref() {
+            validate_query_id(qid)?;
+        }
         let read_only = self.options.read_only || opts.read_only.unwrap_or(false);
         let headers = merge_headers_case_insensitive([&self.options.headers, &opts.headers]);
         let req = TransportRequest {
@@ -603,6 +812,9 @@ impl Client {
             session: None,
             timeout: opts.timeout.or(self.options.query_timeout),
             headers,
+            settings,
+            compression: self.options.compression,
+            query_id,
         };
         self.transport.execute(req).await
     }

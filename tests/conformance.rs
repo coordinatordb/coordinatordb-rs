@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
 
 use coordinatordb::sql::{
     count_placeholders, format_http_param, format_sql_literal, is_read_only_query, is_result_query,
@@ -10,8 +11,8 @@ use coordinatordb::sql::{
 };
 use coordinatordb::tsv::unescape_tsv_bytes;
 use coordinatordb::{
-    parse_dsn, parse_server_error, ColumnType, CoordinatorDate, CoordinatorDateTime, Decimal,
-    Error, ErrorCode, Format, ServerErrorKind, Uuid, Value,
+    parse_dsn, parse_retry_after, parse_server_error, ColumnType, CoordinatorDate,
+    CoordinatorDateTime, Decimal, Error, ErrorCode, Format, ServerErrorKind, Uuid, Value,
 };
 use serde_json::Value as JsonValue;
 
@@ -394,6 +395,14 @@ fn passes_all_conformance_golden_vectors() {
             "http_param_encoding kind={}",
             case["kind"]
         );
+    }
+
+    // 13. Retry-After header parsing
+    for case in doc["retry_after"].as_array().unwrap() {
+        let header = case["header"].as_str().unwrap();
+        let expected = case["expected_ms"].as_u64().map(Duration::from_millis);
+        let actual = parse_retry_after(header, SystemTime::UNIX_EPOCH);
+        assert_eq!(actual, expected, "retry_after header={header:?}");
     }
 }
 

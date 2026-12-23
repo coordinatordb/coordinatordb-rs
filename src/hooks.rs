@@ -41,6 +41,8 @@ pub struct BeforeRequestEvent {
     pub read_only: bool,
     /// Active stateful session ID, if any.
     pub session_id: Option<String>,
+    /// Query correlation ID (`X-CoordinatorDB-Query-Id`), if set.
+    pub query_id: Option<String>,
     /// Request headers with sensitive values (e.g. `Authorization`) redacted.
     pub headers: BTreeMap<String, String>,
 }
@@ -62,6 +64,8 @@ pub struct AfterResponseEvent {
     pub read_only: bool,
     /// Active stateful session ID, if any.
     pub session_id: Option<String>,
+    /// Resolved query correlation ID (server-echoed `X-CoordinatorDB-Query-Id` or sent `query_id`).
+    pub query_id: Option<String>,
     /// HTTP status code returned by the server (e.g. `200`).
     pub http_status: u16,
     /// Elapsed duration of the request.
@@ -87,6 +91,8 @@ pub struct ErrorEvent<'a> {
     pub read_only: bool,
     /// Active stateful session ID, if any.
     pub session_id: Option<String>,
+    /// Query correlation ID (`X-CoordinatorDB-Query-Id`), if set.
+    pub query_id: Option<String>,
     /// HTTP status code if the error was returned by the server.
     pub http_status: Option<u16>,
     /// Elapsed duration until the error occurred.
@@ -97,6 +103,33 @@ pub struct ErrorEvent<'a> {
 
 /// Lifecycle observability hooks attached to a [`crate::Client`] via [`crate::Options::hooks`]
 /// or [`crate::Client::with_hook`].
+///
+/// Sensitive headers (`Authorization`, `Proxy-Authorization`) are automatically redacted in
+/// [`BeforeRequestEvent::headers`], and panics inside callbacks are isolated so session and
+/// transaction cleanup never breaks.
+///
+/// # Examples
+///
+/// ```no_run
+/// use coordinatordb::{Client, Hooks};
+///
+/// # fn example() -> coordinatordb::Result<()> {
+/// let db = Client::connect("coordinatordb://127.0.0.1:24702/default")?.with_hook(
+///     Hooks::new()
+///         .on_before_request(|ev| {
+///             println!("-> {} {} qid={:?}", ev.method, ev.endpoint, ev.query_id);
+///         })
+///         .on_after_response(|ev| {
+///             println!("<- {} ({:?})", ev.http_status, ev.duration);
+///         })
+///         .on_error(|ev| {
+///             eprintln!("!! {} failed: {}", ev.endpoint, ev.error);
+///         }),
+/// );
+/// # let _ = db;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Default)]
 pub struct Hooks {
     /// Invoked immediately before dispatching an HTTP request.
@@ -240,6 +273,7 @@ impl Transport for HookedTransport {
                 sql: String::new(),
                 read_only: true,
                 session_id: None,
+                query_id: None,
                 headers: BTreeMap::new(),
             };
             run_before_hooks(&self.hooks, &before);
@@ -253,6 +287,7 @@ impl Transport for HookedTransport {
                         sql: before.sql,
                         read_only: true,
                         session_id: None,
+                        query_id: None,
                         http_status: 200,
                         duration: start.elapsed(),
                         in_transaction: None,
@@ -269,6 +304,7 @@ impl Transport for HookedTransport {
                         sql: before.sql,
                         read_only: true,
                         session_id: None,
+                        query_id: None,
                         http_status: err.as_server().map(|s| s.http_status),
                         duration: start.elapsed(),
                         error: &err,
@@ -285,6 +321,7 @@ impl Transport for HookedTransport {
             let start = Instant::now();
             let method = if req.read_only { "GET" } else { "POST" }.to_string();
             let session_id = req.session.as_ref().map(|s| s.session_id.clone());
+            let query_id = req.query_id.clone();
             let before = BeforeRequestEvent {
                 method,
                 endpoint: self.default_endpoint.clone(),
@@ -293,6 +330,7 @@ impl Transport for HookedTransport {
                 sql: req.sql.clone(),
                 read_only: req.read_only,
                 session_id,
+                query_id,
                 headers: redact_headers(&req.headers),
             };
             run_before_hooks(&self.hooks, &before);
@@ -310,6 +348,7 @@ impl Transport for HookedTransport {
                         sql: before.sql,
                         read_only: before.read_only,
                         session_id: before.session_id,
+                        query_id: resp.query_id.clone().or(before.query_id),
                         http_status: resp.status,
                         duration: start.elapsed(),
                         in_transaction: resp.in_transaction,
@@ -326,6 +365,7 @@ impl Transport for HookedTransport {
                         sql: before.sql,
                         read_only: before.read_only,
                         session_id: before.session_id,
+                        query_id: before.query_id,
                         http_status: err.as_server().map(|s| s.http_status),
                         duration: start.elapsed(),
                         error: &err,
@@ -341,6 +381,7 @@ impl Transport for HookedTransport {
         Box::pin(async move {
             let start = Instant::now();
             let session_id = req.session.as_ref().map(|s| s.session_id.clone());
+            let query_id = req.query_id.clone();
             let before = BeforeRequestEvent {
                 method: "POST".to_string(),
                 endpoint: self.default_endpoint.clone(),
@@ -349,6 +390,7 @@ impl Transport for HookedTransport {
                 sql: req.query.clone(),
                 read_only: false,
                 session_id,
+                query_id,
                 headers: redact_headers(&req.headers),
             };
             run_before_hooks(&self.hooks, &before);
@@ -366,6 +408,7 @@ impl Transport for HookedTransport {
                         sql: before.sql,
                         read_only: false,
                         session_id: before.session_id,
+                        query_id: resp.query_id.clone().or(before.query_id),
                         http_status: resp.status,
                         duration: start.elapsed(),
                         in_transaction: resp.in_transaction,
@@ -382,6 +425,7 @@ impl Transport for HookedTransport {
                         sql: before.sql,
                         read_only: false,
                         session_id: before.session_id,
+                        query_id: before.query_id,
                         http_status: err.as_server().map(|s| s.http_status),
                         duration: start.elapsed(),
                         error: &err,
@@ -409,6 +453,7 @@ impl Transport for HookedTransport {
                 sql: String::new(),
                 read_only: false,
                 session_id: Some(session_id.clone()),
+                query_id: None,
                 headers: redact_headers(&headers),
             };
             run_before_hooks(&self.hooks, &before);
@@ -422,6 +467,7 @@ impl Transport for HookedTransport {
                         sql: before.sql,
                         read_only: false,
                         session_id: before.session_id,
+                        query_id: None,
                         http_status: 200,
                         duration: start.elapsed(),
                         in_transaction: None,
@@ -438,6 +484,7 @@ impl Transport for HookedTransport {
                         sql: before.sql,
                         read_only: false,
                         session_id: before.session_id,
+                        query_id: None,
                         http_status: err.as_server().map(|s| s.http_status),
                         duration: start.elapsed(),
                         error: &err,

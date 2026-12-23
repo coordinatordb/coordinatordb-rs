@@ -11,16 +11,19 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use bytes::Bytes;
 use coordinatordb::tsv::{decode_cell, parse_data_line, ByteStream, TsvLineReader};
 use coordinatordb::{
-    parse_server_error, BatchOptions, BoxFuture, Client, ColumnType, Decimal, Error, ErrorCode,
-    Executor, Format, Hooks, InsertData, InsertOptions, InsertRequest, IsolationLevel, Options,
-    PingResult, RequestOptions, RetryPolicy, ServerErrorKind, SessionOptions, TlsConfig, Transport,
-    TransportInsertResponse, TransportRequest, TransportResponse, TxOptions, Value,
+    parse_retry_after, parse_server_error, BatchOptions, BoxFuture, Client, ColumnType, Decimal,
+    Error, ErrorCode, Executor, Format, FromRow, Hooks, InsertData, InsertOptions, InsertRequest,
+    IsolationLevel, Options, PingResult, RequestOptions, RetryPolicy, Row, ServerErrorKind,
+    SessionOptions, SettingValue, TlsConfig, Transport, TransportInsertResponse, TransportRequest,
+    TransportResponse, TxOptions, Value, DEFAULT_FAILOVER_COOLDOWN,
 };
+#[cfg(feature = "serde")]
+use coordinatordb::{CoordinatorDate, CoordinatorDateTime, CoordinatorTime, Uuid};
 use futures_core::Stream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -267,6 +270,7 @@ impl Transport for MockTxTransport {
                 content_type: "text/plain".to_string(),
                 endpoint: "http://mock".to_string(),
                 in_transaction: in_tx,
+                query_id: req.query_id,
                 body: empty,
             })
         })
@@ -274,13 +278,14 @@ impl Transport for MockTxTransport {
 
     fn insert(
         &self,
-        _req: InsertRequest,
+        req: InsertRequest,
     ) -> BoxFuture<'_, coordinatordb::Result<TransportInsertResponse>> {
-        Box::pin(async {
+        Box::pin(async move {
             Ok(TransportInsertResponse {
                 status: 200,
                 endpoint: "http://mock".to_string(),
                 in_transaction: Some(true),
+                query_id: req.query_id,
             })
         })
     }
@@ -1014,19 +1019,21 @@ async fn tx_options_headers_and_read_only_propagated_on_borrowed_session() {
                         .to_string(),
                     endpoint: "http://mock".to_string(),
                     in_transaction: Some(true),
+                    query_id: req.query_id,
                     body,
                 })
             })
         }
         fn insert(
             &self,
-            _req: InsertRequest,
+            req: InsertRequest,
         ) -> BoxFuture<'_, coordinatordb::Result<TransportInsertResponse>> {
-            Box::pin(async {
+            Box::pin(async move {
                 Ok(TransportInsertResponse {
                     status: 200,
                     endpoint: "http://mock".to_string(),
                     in_transaction: Some(true),
+                    query_id: req.query_id,
                 })
             })
         }
@@ -1163,6 +1170,7 @@ impl Transport for CaptureTransport {
         &self,
         req: TransportRequest,
     ) -> BoxFuture<'_, coordinatordb::Result<TransportResponse>> {
+        let qid = req.query_id.clone();
         self.requests.lock().unwrap().push(req);
         let err_opt = self.next_error.lock().unwrap().take();
         let body_opt = self.next_body.lock().unwrap().clone();
@@ -1178,6 +1186,7 @@ impl Transport for CaptureTransport {
                     .to_string(),
                 endpoint: "http://capture:24702".to_string(),
                 in_transaction: None,
+                query_id: qid,
                 body: Box::pin(OnceStream(Some(Bytes::from(payload)))),
             })
         })
@@ -1187,6 +1196,7 @@ impl Transport for CaptureTransport {
         &self,
         req: InsertRequest,
     ) -> BoxFuture<'_, coordinatordb::Result<TransportInsertResponse>> {
+        let qid = req.query_id.clone();
         self.inserts.lock().unwrap().push((
             req.database.clone(),
             req.query.clone(),
@@ -1209,6 +1219,7 @@ impl Transport for CaptureTransport {
                 status: 200,
                 endpoint: "http://capture:24702".to_string(),
                 in_transaction: None,
+                query_id: qid,
             })
         })
     }
@@ -1638,4 +1649,917 @@ async fn session_typed_state_helpers_quote_identifiers_and_encode_literals() {
         "EXECUTE \"get\"\"item\"(7, 'a\\'b')\nFORMAT tsv_with_column_names_and_types"
     );
     assert_eq!(reqs[4].sql, "DEALLOCATE PREPARE \"get\"\"item\"");
+}
+
+// =============================================================================
+// Feature Block 1: Per-Query SETTINGS, Gzip Compression & Query Correlation ID
+// =============================================================================
+
+#[tokio::test]
+async fn per_query_settings_wire_encoding_precedence_session_close_and_validation() {
+    let seen_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = Arc::clone(&seen_lines);
+    let (addr, server) = spawn_raw_http_server(move |req, mut sock| {
+        let seen_srv = Arc::clone(&seen_srv);
+        async move {
+            let first_line = req.lines().next().unwrap_or("").to_string();
+            seen_srv.lock().unwrap().push(first_line.clone());
+            let resp = if first_line.contains("session_close=1") || first_line.contains("INSERT") {
+                "HTTP/1.1 200 OK\r\nX-CoordinatorDB-In-Transaction: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            } else {
+                let body = "x\nUInt64\n1\n";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/tab-separated-values; charset=UTF-8; header=present\r\nX-CoordinatorDB-In-Transaction: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    })
+    .await;
+
+    // Formatting check for SettingValue
+    assert_eq!(SettingValue::from(true).as_str(), "1");
+    assert_eq!(SettingValue::from(false).as_str(), "0");
+    assert_eq!(SettingValue::from(42i64).as_str(), "42");
+    assert_eq!(SettingValue::from(1.5f64).as_str(), "1.5");
+    assert_eq!(SettingValue::from("raw_val").as_str(), "raw_val");
+
+    let root = Client::from_options(Options::new(addr)).unwrap();
+    let scoped = root
+        .with_setting("max_threads", 4)
+        .with_settings([("async_insert", true), ("wait_for_async_insert", false)]);
+
+    // Parent stays immutable
+    assert!(root.config().settings.is_empty());
+
+    // 1. GET / with client-scoped settings overridden by per-request settings
+    let _: u64 = scoped
+        .with_read_only(true)
+        .query_with(
+            "SELECT 1",
+            RequestOptions::default()
+                .with_setting("max_threads", 8)
+                .with_setting("max_execution_time", 12.5f64),
+        )
+        .await
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap();
+
+    // 2. POST / exec
+    scoped.exec("SELECT 1").await.unwrap();
+
+    // 3. Streaming INSERT with InsertOptions::with_setting overriding client setting
+    scoped
+        .insert_with(
+            "events",
+            vec![vec![Value::Uint(1)]],
+            InsertOptions::default()
+                .with_columns(["id"])
+                .with_setting("wait_for_async_insert", true),
+        )
+        .await
+        .unwrap();
+
+    // 4. Streaming Batch with BatchOptions::with_setting
+    let mut batch = scoped
+        .batch(
+            "events",
+            BatchOptions::default()
+                .with_columns(["id"])
+                .with_setting("async_insert", true)
+                .with_setting("wait_for_async_insert", true),
+        )
+        .unwrap();
+    batch.append(&[Value::Uint(2)]).await.unwrap();
+    batch.send().await.unwrap();
+
+    // 5. Session inherits client settings on query/exec, NEVER emits settings on session_close=1!
+    scoped
+        .session(SessionOptions::default(), |sess| async move {
+            let _: u64 = sess.query("SELECT 1").await?.scalar().await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    {
+        let lines = seen_lines.lock().unwrap();
+        // GET query: max_threads=8 (override!), async_insert=1, wait_for_async_insert=0, max_execution_time=12.5
+        assert!(lines[0].starts_with("GET /?"));
+        assert!(lines[0].contains("max_threads=8"), "got {}", lines[0]);
+        assert!(!lines[0].contains("max_threads=4"), "got {}", lines[0]);
+        assert!(lines[0].contains("async_insert=1"), "got {}", lines[0]);
+        assert!(
+            lines[0].contains("wait_for_async_insert=0"),
+            "got {}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains("max_execution_time=12.5"),
+            "got {}",
+            lines[0]
+        );
+
+        // POST exec: inherits max_threads=4
+        assert!(lines[1].starts_with("POST /?"));
+        assert!(lines[1].contains("max_threads=4"), "got {}", lines[1]);
+
+        // INSERT: wait_for_async_insert=1 override + async_insert=1
+        assert!(lines[2].contains("async_insert=1"), "got {}", lines[2]);
+        assert!(
+            lines[2].contains("wait_for_async_insert=1"),
+            "got {}",
+            lines[2]
+        );
+
+        // Batch: async_insert=1 + wait_for_async_insert=1
+        assert!(lines[3].contains("async_insert=1"), "got {}", lines[3]);
+        assert!(
+            lines[3].contains("wait_for_async_insert=1"),
+            "got {}",
+            lines[3]
+        );
+
+        // Session query inherits max_threads=4
+        assert!(lines[4].contains("max_threads=4"), "got {}", lines[4]);
+
+        // session_close=1 MUST NEVER contain settings!
+        assert!(lines[5].contains("session_close=1"), "got {}", lines[5]);
+        assert!(!lines[5].contains("max_threads"), "got {}", lines[5]);
+        assert!(!lines[5].contains("async_insert"), "got {}", lines[5]);
+    }
+
+    // 6. Validation: empty and reserved setting keys MUST fail with Error::InvalidConfig
+    for bad_key in [
+        "",
+        "   ",
+        "query",
+        "QUERY",
+        "database",
+        "session_id",
+        "session_timeout",
+        "session_check",
+        "session_close",
+        "param_x",
+        "PARAM_Y",
+    ] {
+        let err = root
+            .with_setting(bad_key, "1")
+            .exec("SELECT 1")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidConfig(_)),
+            "expected InvalidConfig for setting {bad_key:?}, got {err:?}"
+        );
+    }
+
+    server.abort();
+}
+
+#[cfg(feature = "gzip")]
+#[tokio::test]
+async fn gzip_compression_sends_accept_encoding_and_streams_decompressed_response() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write as _;
+
+    let seen_accept = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let seen_srv = Arc::clone(&seen_accept);
+    let mode = Arc::new(AtomicUsize::new(0));
+    let mode_srv = Arc::clone(&mode);
+
+    let (addr, server) = spawn_raw_http_server(move |req, mut sock| {
+        let seen_srv = Arc::clone(&seen_srv);
+        let mode_srv = Arc::clone(&mode_srv);
+        async move {
+            let has_gzip = req.to_ascii_lowercase().contains("accept-encoding: gzip");
+            seen_srv.lock().unwrap().push(has_gzip);
+            let cur = mode_srv.load(Ordering::SeqCst);
+
+            if cur == 0 {
+                // Gzip-compressed multi-row TSV response
+                let mut tsv = String::from("id\tname\nUInt64\tString\n");
+                for i in 1u64..=500 {
+                    tsv.push_str(&format!("{i}\trow_{i}\n"));
+                }
+                let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(tsv.as_bytes()).unwrap();
+                let compressed = enc.finish().unwrap();
+
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/tab-separated-values; charset=UTF-8; header=present\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    compressed.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&compressed).await;
+            } else if cur == 1 {
+                // Uncompressed response even though client sent Accept-Encoding: gzip
+                let body = "x\nUInt64\n77\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/tab-separated-values; charset=UTF-8; header=present\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            } else {
+                // Gzip-compressed server error response
+                let err_body = "CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: missing";
+                let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(err_body.as_bytes()).unwrap();
+                let compressed = enc.finish().unwrap();
+                let header = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    compressed.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&compressed).await;
+            }
+        }
+    })
+    .await;
+
+    let client = Client::from_options(Options::new(addr))
+        .unwrap()
+        .with_compression(true);
+
+    // 1. Gzip streaming TSV query
+    let rows = client
+        .query("SELECT id, name FROM t")
+        .await
+        .unwrap()
+        .all()
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 500);
+    assert_eq!(rows[0].get_by_name::<u64>("id").unwrap(), 1);
+    assert_eq!(rows[499].get_by_name::<String>("name").unwrap(), "row_500");
+
+    // 2. Plain uncompressed response succeeds seamlessly
+    mode.store(1, Ordering::SeqCst);
+    let val: u64 = client
+        .query("SELECT 77")
+        .await
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap();
+    assert_eq!(val, 77);
+
+    // 3. Gzipped error response decodes into structured ServerError
+    mode.store(2, Ordering::SeqCst);
+    let err = client.exec("SELECT * FROM missing").await.unwrap_err();
+    assert!(err.is_code(ErrorCode::UNKNOWN_TABLE));
+    assert_eq!(err.as_server().unwrap().message, "missing");
+
+    assert_eq!(*seen_accept.lock().unwrap(), vec![true, true, true]);
+    server.abort();
+}
+
+#[cfg(not(feature = "gzip"))]
+#[tokio::test]
+async fn gzip_response_without_gzip_feature_returns_clear_error() {
+    // Valid minimal gzip payload for "x\nUInt64\n1\n"
+    const GZIP_PAYLOAD: &[u8] = &[
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xab, 0xe0, 0x0a, 0xf5, 0xcc,
+        0x2b, 0x31, 0x33, 0xe1, 0x32, 0xe4, 0x02, 0x00, 0x5c, 0x1e, 0x2c, 0x26, 0x0b, 0x00, 0x00,
+        0x00,
+    ];
+    let (addr, server) = spawn_raw_http_server(|_req, mut sock| async move {
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/tab-separated-values; charset=UTF-8; header=present\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            GZIP_PAYLOAD.len()
+        );
+        let _ = sock.write_all(header.as_bytes()).await;
+        let _ = sock.write_all(GZIP_PAYLOAD).await;
+    })
+    .await;
+
+    let client = Client::from_options(Options::new(addr)).unwrap();
+    let err = client.query("SELECT 1").await.unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidConfig(ref m) if m.contains("gzip")),
+        "expected clear InvalidConfig error mentioning gzip, got {err:?}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn query_correlation_id_header_meta_hooks_and_validation() {
+    let seen_headers = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = Arc::clone(&seen_headers);
+    let echo_override = Arc::new(AtomicUsize::new(0));
+    let echo_srv = Arc::clone(&echo_override);
+
+    let (addr, server) = spawn_raw_http_server(move |req, mut sock| {
+        let seen_srv = Arc::clone(&seen_srv);
+        let echo_srv = Arc::clone(&echo_srv);
+        async move {
+            seen_srv.lock().unwrap().push(req);
+            let mode = echo_srv.load(Ordering::SeqCst);
+            if mode == 2 {
+                let body = "CoordinatorDB::Exception [code=1001 name=SYNTAX_ERROR]: bad";
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                return;
+            }
+            let extra = if mode == 1 {
+                "X-CoordinatorDB-Query-Id: srv-echoed-99\r\n"
+            } else {
+                ""
+            };
+            let body = "x\nUInt64\n1\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/tab-separated-values; charset=UTF-8; header=present\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    })
+    .await;
+
+    let hook_log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let h_before = Arc::clone(&hook_log);
+    let h_after = Arc::clone(&hook_log);
+    let h_err = Arc::clone(&hook_log);
+
+    let client = Client::from_options(Options::new(addr))
+        .unwrap()
+        .with_query_id("client-qid-1")
+        .with_hook(
+            Hooks::new()
+                .on_before_request(move |e| {
+                    h_before
+                        .lock()
+                        .unwrap()
+                        .push(format!("before:{:?}", e.query_id));
+                })
+                .on_after_response(move |e| {
+                    h_after
+                        .lock()
+                        .unwrap()
+                        .push(format!("after:{:?}", e.query_id));
+                })
+                .on_error(move |e| {
+                    h_err
+                        .lock()
+                        .unwrap()
+                        .push(format!("error:{:?}", e.query_id));
+                }),
+        );
+
+    // 1. No server echo -> meta.query_id falls back to sent query_id
+    let qr1 = client.query("SELECT 1").await.unwrap();
+    assert_eq!(qr1.meta().query_id.as_deref(), Some("client-qid-1"));
+    let _ = qr1.scalar::<u64>().await.unwrap();
+
+    // 2. Per-request override + server echo -> meta.query_id prefers server-echoed value
+    echo_override.store(1, Ordering::SeqCst);
+    let qr2 = client
+        .query_with(
+            "SELECT 1",
+            RequestOptions::default().with_query_id("req-qid-2"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(qr2.meta().query_id.as_deref(), Some("srv-echoed-99"));
+    let _ = qr2.scalar::<u64>().await.unwrap();
+
+    // 3. Error event carries query_id
+    echo_override.store(2, Ordering::SeqCst);
+    let _ = client.exec("BAD SQL").await.unwrap_err();
+
+    {
+        let raw_reqs = seen_headers.lock().unwrap();
+        assert!(raw_reqs[0]
+            .to_ascii_lowercase()
+            .contains("x-coordinatordb-query-id: client-qid-1"));
+        assert!(raw_reqs[1]
+            .to_ascii_lowercase()
+            .contains("x-coordinatordb-query-id: req-qid-2"));
+    }
+
+    let log = hook_log.lock().unwrap().clone();
+    assert_eq!(
+        log,
+        vec![
+            "before:Some(\"client-qid-1\")",
+            "after:Some(\"client-qid-1\")",
+            "before:Some(\"req-qid-2\")",
+            "after:Some(\"srv-echoed-99\")",
+            "before:Some(\"client-qid-1\")",
+            "error:Some(\"client-qid-1\")",
+        ]
+    );
+
+    // 4. Invalid query_id (empty, CR, LF, NUL) rejected with Error::InvalidConfig
+    for bad in ["", "   ", "a\rb", "a\nb", "a\0b"] {
+        let err = client
+            .with_query_id(bad)
+            .exec("SELECT 1")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidConfig(_)),
+            "expected InvalidConfig for query_id {bad:?}, got {err:?}"
+        );
+    }
+
+    server.abort();
+}
+
+// =============================================================================
+// Feature Block 2: Retry-After Parsing & Endpoint Cooldown Circuit Breaker
+// =============================================================================
+
+#[test]
+fn parse_retry_after_supports_delta_seconds_and_imf_fixdate() {
+    // Delta seconds
+    assert_eq!(
+        parse_retry_after("0", UNIX_EPOCH),
+        Some(Duration::from_secs(0))
+    );
+    assert_eq!(
+        parse_retry_after("5", UNIX_EPOCH),
+        Some(Duration::from_secs(5))
+    );
+    assert_eq!(
+        parse_retry_after(" 120 ", UNIX_EPOCH),
+        Some(Duration::from_secs(120))
+    );
+    assert_eq!(parse_retry_after("-1", UNIX_EPOCH), None);
+    assert_eq!(parse_retry_after("abc", UNIX_EPOCH), None);
+    assert_eq!(parse_retry_after("", UNIX_EPOCH), None);
+
+    // IMF-fixdate HTTP-date: Wed, 21 Oct 2026 07:28:00 GMT
+    // 2026-10-21T07:28:00Z -> Unix timestamp = 1792567680
+    let target_secs = 1_792_567_680u64;
+    let now_before = UNIX_EPOCH + Duration::from_secs(target_secs - 15);
+    assert_eq!(
+        parse_retry_after("Wed, 21 Oct 2026 07:28:00 GMT", now_before),
+        Some(Duration::from_secs(15))
+    );
+
+    // Past HTTP-date clamps to 0s
+    let now_after = UNIX_EPOCH + Duration::from_secs(target_secs + 60);
+    assert_eq!(
+        parse_retry_after("Wed, 21 Oct 2026 07:28:00 GMT", now_after),
+        Some(Duration::ZERO)
+    );
+
+    // Invalid dates rejected
+    assert_eq!(
+        parse_retry_after("Wed, 31 Feb 2026 07:28:00 GMT", UNIX_EPOCH),
+        None
+    );
+    assert_eq!(
+        parse_retry_after("Wed, 21 Oct 2026 25:00:00 GMT", UNIX_EPOCH),
+        None
+    );
+    assert_eq!(
+        parse_retry_after("Wed, 21 Oct 2026 07:28:00 PST", UNIX_EPOCH),
+        None
+    );
+}
+
+#[tokio::test]
+async fn retry_transport_honors_retry_after_capped_by_max_delay_and_timeout() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_srv = Arc::clone(&attempts);
+    let retry_after_val = Arc::new(Mutex::new("1".to_string()));
+    let ra_srv = Arc::clone(&retry_after_val);
+
+    let (addr, server) = spawn_raw_http_server(move |_req, mut sock| {
+        let attempts_srv = Arc::clone(&attempts_srv);
+        let ra_srv = Arc::clone(&ra_srv);
+        async move {
+            let n = attempts_srv.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                let ra = ra_srv.lock().unwrap().clone();
+                let body = "CoordinatorDB::Exception [code=6003 name=TOO_MANY_QUERIES]: busy";
+                let resp = format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nRetry-After: {ra}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                return;
+            }
+            let body = "x\nUInt64\n9\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/tab-separated-values; charset=UTF-8; header=present\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    })
+    .await;
+
+    // 1. Without retries, ServerError exposes parsed retry_after = Some(1s)
+    let no_retry = Client::from_options(Options::new(&addr)).unwrap();
+    let err = no_retry
+        .with_read_only(true)
+        .query("SELECT 9")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.as_server().unwrap().retry_after,
+        Some(Duration::from_secs(1))
+    );
+
+    // 2. With RetryTransport and max_delay = 80ms, Retry-After: 1 is capped at 80ms!
+    attempts.store(0, Ordering::SeqCst);
+    let mut opts = Options::new(&addr);
+    opts.retry = RetryPolicy {
+        max_retries: 2,
+        base_delay: Duration::from_millis(5),
+        max_delay: Duration::from_millis(80),
+    };
+    let client = Client::from_options(opts).unwrap();
+    let start = Instant::now();
+    let val: u64 = client
+        .with_read_only(true)
+        .query("SELECT 9")
+        .await
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(val, 9);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert!(
+        elapsed >= Duration::from_millis(70) && elapsed < Duration::from_millis(500),
+        "expected capped Retry-After sleep (~80ms), got {elapsed:?}"
+    );
+
+    // 3. Caller timeout shorter than Retry-After -> MUST NOT sleep past caller timeout!
+    attempts.store(0, Ordering::SeqCst);
+    *retry_after_val.lock().unwrap() = "10".to_string();
+    let mut opts2 = Options::new(&addr);
+    opts2.retry = RetryPolicy {
+        max_retries: 3,
+        base_delay: Duration::from_millis(5),
+        max_delay: Duration::from_secs(10),
+    };
+    let client2 = Client::from_options(opts2).unwrap();
+    let start2 = Instant::now();
+    let err2 = client2
+        .with_read_only(true)
+        .with_timeout(Duration::from_millis(60))
+        .query("SELECT 9")
+        .await
+        .unwrap_err();
+    let elapsed2 = start2.elapsed();
+    assert!(err2.is_rate_limit());
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert!(
+        elapsed2 < Duration::from_millis(250),
+        "RetryTransport slept past caller timeout: {elapsed2:?}"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn endpoint_health_cooldown_skips_dead_node_and_supports_half_open_recovery() {
+    assert_eq!(
+        Options::default().failover_cooldown,
+        DEFAULT_FAILOVER_COOLDOWN
+    );
+
+    // Part A: node1 returns 503 (cooled down), node2 returns 200 -> subsequent requests skip node1!
+    let hits1 = Arc::new(AtomicUsize::new(0));
+    let hits1_srv = Arc::clone(&hits1);
+    let (addr1, srv1) = spawn_raw_http_server(move |_req, mut sock| {
+        let hits1_srv = Arc::clone(&hits1_srv);
+        async move {
+            hits1_srv.fetch_add(1, Ordering::SeqCst);
+            let body = "CoordinatorDB::Exception [code=5010 name=NOT_METASTORE_LEADER]: follower";
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    })
+    .await;
+
+    let hits2 = Arc::new(AtomicUsize::new(0));
+    let hits2_srv = Arc::clone(&hits2);
+    let (addr2, srv2) = spawn_raw_http_server(move |_req, mut sock| {
+        let hits2_srv = Arc::clone(&hits2_srv);
+        async move {
+            hits2_srv.fetch_add(1, Ordering::SeqCst);
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nOk.\n";
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    })
+    .await;
+
+    let opts = Options {
+        addrs: vec![addr1.clone(), addr2.clone()],
+        failover_cooldown: Duration::from_secs(5),
+        ..Options::default()
+    };
+    let client = Client::from_options(opts).unwrap();
+
+    for _ in 0..4 {
+        let p = client.ping().await.unwrap();
+        assert_eq!(p.endpoint, format!("http://{addr2}"));
+    }
+    assert_eq!(
+        hits1.load(Ordering::SeqCst),
+        1,
+        "cooled-down node1 must only be dialed once"
+    );
+    assert_eq!(hits2.load(Ordering::SeqCst), 4);
+    srv1.abort();
+    srv2.abort();
+
+    // Part B: Half-open probe fallback when ALL endpoints are in cooldown -> probes soonest-expiring first!
+    let probe_order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let n1_healthy = Arc::new(AtomicUsize::new(0));
+    let n2_healthy = Arc::new(AtomicUsize::new(0));
+
+    let po1 = Arc::clone(&probe_order);
+    let h1_flag = Arc::clone(&n1_healthy);
+    let (haddr1, hsrv1) = spawn_raw_http_server(move |_req, mut sock| {
+        let po1 = Arc::clone(&po1);
+        let h1_flag = Arc::clone(&h1_flag);
+        async move {
+            po1.lock().unwrap().push("n1");
+            if h1_flag.load(Ordering::SeqCst) == 0 {
+                // Long Retry-After (30s) so n1 expires MUCH later than n2!
+                let body = "CoordinatorDB::Exception [code=6003 name=TOO_MANY_QUERIES]: busy";
+                let resp = format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            } else {
+                let resp =
+                    "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nOk.\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        }
+    })
+    .await;
+
+    let po2 = Arc::clone(&probe_order);
+    let h2_flag = Arc::clone(&n2_healthy);
+    let (haddr2, hsrv2) = spawn_raw_http_server(move |_req, mut sock| {
+        let po2 = Arc::clone(&po2);
+        let h2_flag = Arc::clone(&h2_flag);
+        async move {
+            po2.lock().unwrap().push("n2");
+            if h2_flag.load(Ordering::SeqCst) == 0 {
+                // Short Retry-After (1s) -> n2 cooldown expires sooner than n1!
+                let body = "CoordinatorDB::Exception [code=6003 name=TOO_MANY_QUERIES]: busy";
+                let resp = format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            } else {
+                let resp =
+                    "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nOk.\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        }
+    })
+    .await;
+
+    let hopts = Options {
+        addrs: vec![haddr1, haddr2.clone()],
+        failover_cooldown: Duration::from_secs(2),
+        ..Options::default()
+    };
+    let hclient = Client::from_options(hopts).unwrap();
+
+    // First ping fails on BOTH n1 (cooldown 30s) and n2 (cooldown 2s).
+    assert!(hclient.ping().await.is_err());
+    assert_eq!(*probe_order.lock().unwrap(), vec!["n1", "n2"]);
+    probe_order.lock().unwrap().clear();
+
+    // Bring n2 back up while BOTH endpoints are still in cooldown!
+    n2_healthy.store(1, Ordering::SeqCst);
+
+    // Half-open probe MUST try n2 FIRST (its 2s cooldown expires before n1's 30s cooldown)!
+    let recovered = hclient.ping().await.unwrap();
+    assert_eq!(recovered.endpoint, format!("http://{haddr2}"));
+    assert_eq!(*probe_order.lock().unwrap(), vec!["n2"]);
+
+    // Subsequent ping stays on recovered n2 (its cooldown was cleared on success!)
+    probe_order.lock().unwrap().clear();
+    let again = hclient.ping().await.unwrap();
+    assert_eq!(again.endpoint, format!("http://{haddr2}"));
+    assert_eq!(*probe_order.lock().unwrap(), vec!["n2"]);
+
+    hsrv1.abort();
+    hsrv2.abort();
+}
+
+// =============================================================================
+// Feature Block 3: Direct Auto-Mapping (FromRow + optional serde query_as)
+// =============================================================================
+
+#[derive(Debug, PartialEq, Eq)]
+struct ManualUser {
+    id: u64,
+    name: String,
+    note: Option<String>,
+}
+
+impl FromRow for ManualUser {
+    fn from_row(row: &Row) -> coordinatordb::Result<Self> {
+        Ok(Self {
+            id: row.get_by_name("id")?,
+            name: row.get_by_name("name")?,
+            note: row.get_by_name("note")?,
+        })
+    }
+}
+
+#[tokio::test]
+async fn zero_dep_from_row_collectors_work_without_serde() {
+    let mock = Arc::new(CaptureTransport::default());
+    let client = Client::with_transport(Options::default(), mock.clone()).unwrap();
+
+    mock.set_tsv("id\tname\tnote\nUInt64\tString\tNullable(String)\n1\talice\thi\n2\tbob\t\\N\n");
+    let users: Vec<ManualUser> = client
+        .query("SELECT id, name, note FROM users")
+        .await
+        .unwrap()
+        .all_from_row()
+        .await
+        .unwrap();
+    assert_eq!(
+        users,
+        vec![
+            ManualUser {
+                id: 1,
+                name: "alice".into(),
+                note: Some("hi".into()),
+            },
+            ManualUser {
+                id: 2,
+                name: "bob".into(),
+                note: None,
+            },
+        ]
+    );
+
+    let first: Option<ManualUser> = client
+        .query("SELECT id, name, note FROM users")
+        .await
+        .unwrap()
+        .first_from_row()
+        .await
+        .unwrap();
+    assert_eq!(first.unwrap().id, 1);
+
+    mock.set_tsv("id\tname\tnote\nUInt64\tString\tNullable(String)\n42\tcarol\t\\N\n");
+    let one: ManualUser = client
+        .query("SELECT id, name, note FROM users WHERE id = 42")
+        .await
+        .unwrap()
+        .one_from_row()
+        .await
+        .unwrap();
+    assert_eq!(one.id, 42);
+    assert_eq!(one.name, "carol");
+    assert_eq!(one.note, None);
+
+    // Empty result -> one_from_row returns NoRows, first_from_row returns None
+    mock.set_tsv("id\tname\tnote\nUInt64\tString\tNullable(String)\n");
+    assert!(client
+        .query("SELECT id, name, note FROM empty")
+        .await
+        .unwrap()
+        .one_from_row::<ManualUser>()
+        .await
+        .unwrap_err()
+        .is_no_rows());
+    assert!(client
+        .query("SELECT id, name, note FROM empty")
+        .await
+        .unwrap()
+        .first_from_row::<ManualUser>()
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[cfg(feature = "serde")]
+#[tokio::test]
+async fn serde_row_deserialize_and_query_as_across_client_session_and_tx() {
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct RichRecord {
+        id: u64,
+        signed_n: i64,
+        big_u64: u64,
+        score: f64,
+        active: bool,
+        name: String,
+        opt: Option<String>,
+        dec: Decimal,
+        dec_str: String,
+        dt: CoordinatorDate,
+        tm: CoordinatorTime,
+        ts: CoordinatorDateTime,
+        u: Uuid,
+        tags: Vec<String>,
+        kv: BTreeMap<String, i64>,
+    }
+
+    let mock = Arc::new(CaptureTransport::default());
+    let sample_uuid = "550e8400-e29b-41d4-a716-446655440000";
+    let header =
+        "id\tsigned_n\tbig_u64\tscore\tactive\tname\topt\tdec\tdec_str\tdt\ttm\tts\tu\ttags\tkv\n";
+    let types = "UInt64\tInt64\tUInt64\tFloat64\tBool\tString\tNullable(String)\tDecimal(12, 2)\tDecimal(12, 2)\tDate\tTime\tDateTime('UTC')\tUUID\tArray(String)\tMap(String, Int64)\n";
+    let row1 = format!(
+        "1\t-42\t{}\t3.5\ttrue\talice\t\\N\t19.99\t19.99\t2026-12-20\t12:34:56\t2026-12-20 12:34:56\t{sample_uuid}\t['a','b']\t{{'k1':10,'k2':20}}\n",
+        u64::MAX
+    );
+    mock.set_tsv(&format!("{header}{types}{row1}"));
+
+    let client = Client::with_transport(Options::default(), mock.clone()).unwrap();
+
+    // 1. Direct Client::query_as & Client::query_as_with
+    let list: Vec<RichRecord> = client.query_as("SELECT * FROM rich").await.unwrap();
+    assert_eq!(list.len(), 1);
+    let rec = &list[0];
+    assert_eq!(rec.id, 1);
+    assert_eq!(rec.signed_n, -42);
+    assert_eq!(rec.big_u64, u64::MAX);
+    assert!((rec.score - 3.5).abs() < 1e-9);
+    assert!(rec.active);
+    assert_eq!(rec.name, "alice");
+    assert_eq!(rec.opt, None);
+    assert_eq!(rec.dec, Decimal::parse("19.99").unwrap());
+    assert_eq!(rec.dec_str, "19.99");
+    assert_eq!(rec.dt, CoordinatorDate::new(2026, 12, 20).unwrap());
+    assert_eq!(rec.tm, CoordinatorTime::parse("12:34:56").unwrap());
+    assert_eq!(
+        rec.ts,
+        CoordinatorDateTime::parse("2026-12-20 12:34:56").unwrap()
+    );
+    assert_eq!(rec.u, Uuid::parse(sample_uuid).unwrap());
+    assert_eq!(rec.tags, vec!["a", "b"]);
+    assert_eq!(
+        rec.kv,
+        BTreeMap::from([("k1".to_string(), 10), ("k2".to_string(), 20)])
+    );
+
+    // 2. QueryResult::one_as / first_as / Row::deserialize
+    let one: RichRecord = client
+        .query("SELECT * FROM rich")
+        .await
+        .unwrap()
+        .one_as()
+        .await
+        .unwrap();
+    assert_eq!(one, list[0]);
+
+    let first: Option<RichRecord> = client
+        .query("SELECT * FROM rich")
+        .await
+        .unwrap()
+        .first_as()
+        .await
+        .unwrap();
+    assert_eq!(first.as_ref(), Some(&list[0]));
+
+    let raw_row = client
+        .query("SELECT * FROM rich")
+        .await
+        .unwrap()
+        .one()
+        .await
+        .unwrap();
+    let deserialized: RichRecord = raw_row.deserialize().unwrap();
+    assert_eq!(deserialized, list[0]);
+
+    // 3. query_as / query_as_with on Session and Tx
+    let sess = client.open_session(SessionOptions::default()).unwrap();
+    let s_list: Vec<RichRecord> = sess
+        .query_as_with(
+            "SELECT * FROM rich",
+            RequestOptions::default().with_param("x", 1u64),
+        )
+        .await
+        .unwrap();
+    assert_eq!(s_list.len(), 1);
+
+    let tx = sess.begin_transaction(TxOptions::default()).await.unwrap();
+    let t_list: Vec<RichRecord> = tx.query_as("SELECT * FROM rich").await.unwrap();
+    assert_eq!(t_list.len(), 1);
+    tx.commit().await.unwrap();
+    sess.close().await.unwrap();
 }

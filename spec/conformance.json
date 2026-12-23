@@ -569,5 +569,13 @@
     {"kind": "string", "value": "hello world", "expected": "hello world"},
     {"kind": "array_string", "value": ["a", "it's"], "expected": "['a','it\\'s']"},
     {"kind": "map_string_int64", "value": {"a": 1, "b": 2}, "expected": "{'a':1,'b':2}"}
+  ],
+  "retry_after": [
+    {"header": "0", "expected_ms": 0},
+    {"header": "5", "expected_ms": 5000},
+    {"header": "120", "expected_ms": 120000},
+    {"header": "-1", "expected_ms": null},
+    {"header": "abc", "expected_ms": null},
+    {"header": "", "expected_ms": null}
   ]
 }

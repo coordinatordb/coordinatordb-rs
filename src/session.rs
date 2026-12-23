@@ -21,8 +21,8 @@ use crate::error::{Error, Result};
 use crate::executor::{build_table_insert_sql, bytes_to_byte_stream};
 use crate::format::Format;
 use crate::options::{
-    merge_headers_case_insensitive, BatchOptions, InsertData, InsertOptions, RequestOptions,
-    SessionOptions, TxOptions,
+    merge_headers_case_insensitive, merge_settings, validate_query_id, BatchOptions, InsertData,
+    InsertOptions, RequestOptions, SessionOptions, TxOptions,
 };
 use crate::rows::{
     drain_stream_checked, ExecResult, ExportResult, HookGuard, InsertResult, OnCloseHook,
@@ -121,7 +121,10 @@ struct SessionInner {
     timeout_secs: u64,
     default_read_only: bool,
     default_raw_strings: bool,
+    default_compression: bool,
     default_query_timeout: Option<Duration>,
+    default_settings: BTreeMap<String, String>,
+    default_query_id: Option<String>,
     session_headers: BTreeMap<String, String>,
     database: Mutex<String>,
     started: AtomicBool,
@@ -216,10 +219,43 @@ impl SessionInner {
 /// Stateful CoordinatorDB HTTP session (`USE`, `SET`, `CREATE TEMPORARY TABLE`, `PREPARE`/`EXECUTE`,
 /// and interactive MVCC transactions).
 ///
-/// Implements [`crate::Executor`] (`query`, `exec`, `insert`, `batch`, `export`), plus nested
-/// transactions (`transaction`, `begin_transaction`) and typed session-state & lifecycle methods
-/// (`use_database`, `set`, `prepare`, `execute_prepared`, `deallocate`, `id`, `in_transaction`,
-/// `is_closed`, `close`).
+/// Prefer [`crate::Client::session`] for automatic `session_close=1` cleanup, or use
+/// [`crate::Client::open_session`] when you need manual control over [`Session::close`].
+///
+/// Implements [`crate::Executor`] ([`Session::query`], [`Session::exec`], [`Session::insert`],
+/// [`Session::batch`], [`Session::export`]), plus nested transactions
+/// ([`Session::transaction`], [`Session::begin_transaction`]) and typed session-state & lifecycle
+/// methods ([`Session::use_database`], [`Session::set`], [`Session::prepare`],
+/// [`Session::execute_prepared`], [`Session::deallocate`], [`Session::id`],
+/// [`Session::in_transaction`], [`Session::is_closed`], [`Session::close`]).
+///
+/// # Examples
+///
+/// ```no_run
+/// use coordinatordb::{Client, SessionOptions, Value};
+///
+/// # async fn example(db: &Client) -> coordinatordb::Result<()> {
+/// let count: u64 = db
+///     .session(SessionOptions::default(), |sess| async move {
+///         sess.use_database("default").await?;
+///         sess.exec("CREATE TEMPORARY TABLE scratch (id UInt64)").await?;
+///         sess.insert("scratch", vec![vec![Value::Uint(1)], vec![Value::Uint(2)]])
+///             .await?;
+///         sess.prepare("count_above", "SELECT count() FROM scratch WHERE id > $1")
+///             .await?;
+///         let n: u64 = sess
+///             .execute_prepared("count_above", &[Value::Uint(0)])
+///             .await?
+///             .scalar()
+///             .await?;
+///         sess.deallocate("count_above").await?;
+///         Ok(n)
+///     })
+///     .await?;
+/// assert_eq!(count, 2);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone)]
 pub struct Session {
     inner: Arc<SessionInner>,
@@ -233,8 +269,11 @@ impl Session {
         default_timeout_secs: u64,
         default_read_only: bool,
         default_raw_strings: bool,
+        default_compression: bool,
         default_query_timeout: Option<Duration>,
         base_headers: &BTreeMap<String, String>,
+        base_settings: &BTreeMap<String, String>,
+        default_query_id: Option<String>,
         opts: SessionOptions,
     ) -> Result<Self> {
         let timeout_secs = opts.timeout_secs.unwrap_or(default_timeout_secs);
@@ -252,7 +291,10 @@ impl Session {
                 timeout_secs,
                 default_read_only,
                 default_raw_strings,
+                default_compression,
                 default_query_timeout,
+                default_settings: base_settings.clone(),
+                default_query_id,
                 session_headers,
                 database: Mutex::new(database),
                 started: AtomicBool::new(false),
@@ -284,6 +326,7 @@ impl Session {
             duration: start.elapsed(),
             http_status: resp.status,
             in_transaction: resp.in_transaction,
+            query_id: resp.query_id,
         };
         let raw_strings = opts.raw_strings.unwrap_or(self.inner.default_raw_strings);
         install_stream(&slot, resp.body);
@@ -296,6 +339,22 @@ impl Session {
             guard.disarm(),
         )
         .await
+    }
+
+    /// Executes a result-producing SQL query on this session and deserializes all rows into `Vec<T>` via `serde`.
+    #[cfg(feature = "serde")]
+    pub async fn query_as<T: serde::de::DeserializeOwned>(&self, sql: &str) -> Result<Vec<T>> {
+        self.query(sql).await?.all_as::<T>().await
+    }
+
+    /// Executes a result-producing SQL query with [`RequestOptions`] on this session and deserializes all rows into `Vec<T>` via `serde`.
+    #[cfg(feature = "serde")]
+    pub async fn query_as_with<T: serde::de::DeserializeOwned>(
+        &self,
+        sql: &str,
+        opts: RequestOptions,
+    ) -> Result<Vec<T>> {
+        self.query_with(sql, opts).await?.all_as::<T>().await
     }
 
     /// Executes a DDL/DML SQL statement on this session and drains the HTTP body.
@@ -317,6 +376,7 @@ impl Session {
         let status = resp.status;
         let endpoint = resp.endpoint;
         let in_transaction = resp.in_transaction;
+        let query_id = resp.query_id;
         install_stream(&slot, resp.body);
         let abortable: ByteStream = Box::pin(AbortableByteStream { slot });
         drain_stream_checked(abortable).await?;
@@ -332,6 +392,7 @@ impl Session {
             duration: start.elapsed(),
             http_status: status,
             in_transaction,
+            query_id,
         }))
     }
 
@@ -365,6 +426,8 @@ impl Session {
                     batch_size: opts.batch_size.unwrap_or(1000),
                     database: opts.database,
                     headers: opts.headers,
+                    settings: opts.settings,
+                    query_id: opts.query_id,
                     timeout: opts.timeout,
                 };
                 let mut batch = self.open_batch(table, true, batch_opts)?;
@@ -388,6 +451,8 @@ impl Session {
                     batch_size: opts.batch_size.unwrap_or(1000),
                     database: opts.database,
                     headers: opts.headers,
+                    settings: opts.settings,
+                    query_id: opts.query_id,
                     timeout: opts.timeout,
                 };
                 let mut batch = self.open_batch(table, true, batch_opts)?;
@@ -451,6 +516,7 @@ impl Session {
             duration: start.elapsed(),
             http_status: resp.status,
             in_transaction: resp.in_transaction,
+            query_id: resp.query_id,
         };
         install_stream(&slot, resp.body);
         let abortable: ByteStream = Box::pin(AbortableByteStream { slot });
@@ -636,6 +702,7 @@ impl Session {
         let status = resp.status;
         let endpoint = resp.endpoint;
         let in_transaction = resp.in_transaction;
+        let query_id = resp.query_id;
         install_stream(&slot, resp.body);
         let abortable: ByteStream = Box::pin(AbortableByteStream { slot });
         drain_stream_checked(abortable).await?;
@@ -644,6 +711,7 @@ impl Session {
             duration: start.elapsed(),
             http_status: status,
             in_transaction,
+            query_id,
         }))
     }
 
@@ -659,6 +727,13 @@ impl Session {
         let insert_sql = build_table_insert_sql(table, &opts.columns)?;
         let query = normalize_batch_insert_sql(&insert_sql, format)?;
         let encoded_params = encode_params(&opts.params)?;
+        let settings = merge_settings(&self.inner.default_settings, &opts.settings)?;
+        let query_id = opts
+            .query_id
+            .or_else(|| self.inner.default_query_id.clone());
+        if let Some(qid) = query_id.as_deref() {
+            validate_query_id(qid)?;
+        }
         let headers = merge_headers_case_insensitive([&self.inner.session_headers, &opts.headers]);
         let db = opts.database.unwrap_or_else(|| {
             self.inner
@@ -674,6 +749,8 @@ impl Session {
             session: Some(self.inner.session_params()),
             timeout: opts.timeout.or(self.inner.default_query_timeout),
             headers,
+            settings,
+            query_id,
             body,
         };
         let res = self.inner.transport.insert(req).await;
@@ -685,6 +762,7 @@ impl Session {
                     duration: start.elapsed(),
                     http_status: resp.status,
                     in_transaction: resp.in_transaction,
+                    query_id: resp.query_id,
                 };
                 Ok(InsertResult::new(0, 1, meta))
             }
@@ -707,6 +785,14 @@ impl Session {
             return Err(Error::InvalidConfig(
                 "cannot open batch on a read-only session".to_string(),
             ));
+        }
+        let settings = merge_settings(&self.inner.default_settings, &opts.settings)?;
+        let query_id = opts
+            .query_id
+            .take()
+            .or_else(|| self.inner.default_query_id.clone());
+        if let Some(qid) = query_id.as_deref() {
+            validate_query_id(qid)?;
         }
         let (res, guard) = self.inner.acquire_active_resource()?;
         let abort_slot = Arc::clone(&res.batch_abort);
@@ -732,6 +818,8 @@ impl Session {
             force_table,
             opts,
             headers,
+            settings,
+            query_id,
             Some(self.inner.session_params()),
             Some(on_in_tx),
             guard.disarm(),
@@ -751,6 +839,19 @@ impl Session {
         } else {
             self.inner.default_read_only || opts.read_only.unwrap_or(false)
         };
+        let (settings, compression, query_id) = if force_post_control {
+            (BTreeMap::new(), false, None)
+        } else {
+            let merged_settings = merge_settings(&self.inner.default_settings, &opts.settings)?;
+            let qid = opts
+                .query_id
+                .clone()
+                .or_else(|| self.inner.default_query_id.clone());
+            if let Some(id) = qid.as_deref() {
+                validate_query_id(id)?;
+            }
+            (merged_settings, self.inner.default_compression, qid)
+        };
         let headers = merge_headers_case_insensitive([&self.inner.session_headers, &opts.headers]);
         let db = opts.database.clone().unwrap_or_else(|| {
             self.inner
@@ -767,6 +868,9 @@ impl Session {
             session: Some(self.inner.session_params()),
             timeout: opts.timeout.or(self.inner.default_query_timeout),
             headers,
+            settings,
+            compression,
+            query_id,
         };
         match self.inner.transport.execute(req).await {
             Ok(resp) => {
